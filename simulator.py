@@ -1,0 +1,452 @@
+from centralized_dispatch import CentralizedDispatch
+import numpy as np
+import pandas as pd
+import time
+from typing import Dict, List, Tuple, Set
+from collections import defaultdict
+
+class SAEVSimulator:
+    """
+    Simulator for Shared Autonomous Electric Vehicles (SAEVs) using the Maximum Stability Dispatch policy.
+    Integrates optimization and simulation in a single framework.
+    """
+    
+    def __init__(self, 
+                 N: List[int],                 # Set of nodes
+                 V: List[int],                 # Set of vehicles
+                 N_q: List[int],               # Charging capacity at each node
+                 C_qr: List[List[int]],        # Travel time between nodes
+                 B_qr: List[List[float]],      # Energy consumption between nodes
+                 Gamma_ch: float,              # Charging rate
+                 Gamma_dch: float,             # Discharging rate 
+                 e_min: float,                 # Minimum energy level 
+                 e_max: float,                 # Maximum energy capacity 
+                 T: int,                       # Time horizon for optimization
+                 mu_w: float = 1.0,            # Weight for pressure term
+                 mu_Y: float = 1.0,            # Weight for passenger service value
+                 mu_ch: float = 1.0,           # Weight for charging cost
+                 mu_dch: float = 1.0,          # Weight for discharging benefit
+                 mu_T: float = 1.0,            # Weight for time-sensitive service
+                 time_limit: int = None,       # Time limit for optimization (seconds)
+                 mip_gap: float = 0.01,        # MIP gap tolerance
+                 threads: int = None,          # Number of threads
+                 verbose: bool = False,         # Whether to display solver output
+                 seed: int = 123):
+        """
+        Initialize the SAEV simulator with network and vehicle parameters.
+        """
+        # Set random seed
+        np.random.seed(seed)
+        
+        # Store network parameters
+        self.N = N
+        self.V = V
+        self.N_q = N_q
+        self.C_qr = C_qr
+        self.B_qr = B_qr
+        self.Gamma_ch = Gamma_ch
+        self.Gamma_dch = Gamma_dch
+        self.e_min = e_min
+        self.e_max = e_max
+        self.T = T
+        
+        # Store objective weights
+        self.mu_w = mu_w
+        self.mu_Y = mu_Y
+        self.mu_ch = mu_ch
+        self.mu_dch = mu_dch
+        self.mu_T = mu_T
+        
+        # Store solver parameters
+        self.time_limit = time_limit
+        self.mip_gap = mip_gap
+        self.threads = threads
+        self.verbose = verbose
+        
+        # Initialize simulation state variables
+        self.current_time = 0
+        self.w_qr = None  # Current queue lengths
+        self.d_qr = None  # Predicted demand
+        self.x_v = None   # Vehicle locations
+        self.t_v = None   # Time until vehicle available
+        self.e_v = None   # Vehicle energy levels
+        
+        # Initialize the optimizer
+        self.optimizer = self._create_optimizer()
+        
+        # Storage for simulation history
+        self.history = {
+            'time': [],
+            'queue_lengths': [],
+            'vehicle_locations': [],
+            'vehicle_availability': [],
+            'vehicle_energy': [],
+            'decisions': []
+        }
+    
+    def _create_optimizer(self):
+        """
+        Create the Maximum Stability Dispatch optimizer.
+        """
+        return CentralizedDispatch(
+            N=self.N,
+            V=self.V,
+            N_q=self.N_q,
+            C_qr=self.C_qr,
+            B_qr=self.B_qr,
+            Gamma_ch=self.Gamma_ch,
+            Gamma_dch=self.Gamma_dch,
+            e_min=self.e_min,
+            e_max=self.e_max,
+            T=self.T,
+            mu_w=self.mu_w,
+            mu_Y=self.mu_Y,
+            mu_ch=self.mu_ch,
+            mu_dch=self.mu_dch,
+            mu_T=self.mu_T,
+            time_limit=self.time_limit,
+            mip_gap=self.mip_gap,
+            threads=self.threads,
+            verbose=self.verbose
+        )
+    
+    def initialize_simulation(self, 
+                             w_qr: List[List[int]],      # Initial queue lengths
+                             d_qr: List[List[float]],    # Predicted future demand
+                             x_v: List[int],             # Initial vehicle locations
+                             t_v: List[int],             # Initial time until vehicle is available
+                             e_v: List[float]):          # Initial energy levels
+        """
+        Initialize the simulation with starting conditions.
+        """
+        # Validate input dimensions
+        if len(w_qr) != len(self.N) or len(w_qr[0]) != len(self.N):
+            raise ValueError(f"Queue length matrix dimensions {len(w_qr)}x{len(w_qr[0])} don't match node count {len(self.N)}")
+        
+        if len(d_qr) != len(self.N) or len(d_qr[0]) != len(self.N):
+            raise ValueError(f"Demand matrix dimensions {len(d_qr)}x{len(d_qr[0])} don't match node count {len(self.N)}")
+        
+        if len(x_v) != len(self.V):
+            raise ValueError(f"Vehicle location count {len(x_v)} doesn't match vehicle count {len(self.V)}")
+        
+        if len(t_v) != len(self.V):
+            raise ValueError(f"Vehicle availability count {len(t_v)} doesn't match vehicle count {len(self.V)}")
+        
+        if len(e_v) != len(self.V):
+            raise ValueError(f"Vehicle energy count {len(e_v)} doesn't match vehicle count {len(self.V)}")
+        
+        # Store initial state
+        self.current_time = 0
+        self.w_qr = [row[:] for row in w_qr]  # Deep copy
+        self.d_qr = [row[:] for row in d_qr]  # Deep copy
+        self.x_v = x_v.copy()
+        self.t_v = t_v.copy()
+        self.e_v = e_v.copy()
+        
+        # Record initial state in history
+        self._record_state(None)
+        
+        # Log initialization
+        print(f"Simulation initialized at time {self.current_time}")
+        print(f"Queue lengths: {self.w_qr}")
+        print(f"Vehicle locations: {self.x_v}")
+        print(f"Vehicle availability times: {self.t_v}")
+        print(f"Vehicle energy levels: {self.e_v}")
+    
+    def simulate(self, num_steps: int):
+        """
+        Run the simulation for a specified number of time steps.
+        
+        Args:
+            num_steps: Number of time steps to simulate
+        
+        Returns:
+            Simulation history
+        """
+        if self.w_qr is None:
+            raise ValueError("Simulation not initialized. Call initialize_simulation first.")
+        
+        print(f"Starting simulation for {num_steps} time steps...")
+        
+        for step in range(num_steps):
+            self.current_time += 1
+            print(f"\n--- Time Step {self.current_time} ---")
+            
+            # Solve the dispatch problem
+            result = self.optimizer.solve_problem(
+                self.w_qr, self.d_qr, self.x_v, self.t_v, self.e_v
+            )
+            
+            # Extract decisions - now includes separate Y and Y_star
+            y_decisions = result['y']
+            Y_decisions = result['Y']
+            Y_star_decisions = result['Y_star']
+            gamma_ch_decisions = result['gamma_ch']
+            gamma_dch_decisions = result['gamma_dch']
+            
+            # Update simulation state
+            self.w_qr, self.x_v, self.t_v, self.e_v = self.update_simulation(
+                y_decisions, Y_decisions, Y_star_decisions, gamma_ch_decisions, gamma_dch_decisions
+            )
+            
+            # Record state
+            self._record_state({
+                'y': y_decisions,
+                'Y': Y_decisions,
+                'Y_star': Y_star_decisions,
+                'gamma_ch': gamma_ch_decisions,
+                'gamma_dch': gamma_dch_decisions,
+                'objective_value': result['objective_value']
+            })
+            
+        print(f"Simulation completed after {num_steps} time steps.")
+        return self.history
+    
+    def update_simulation(self, 
+                         y: Dict[Tuple, int], 
+                         Y: Dict[Tuple, int],
+                         Y_star: Dict[Tuple, int], 
+                         gamma_ch: Dict[Tuple, float], 
+                         gamma_dch: Dict[Tuple, float]):
+        """
+        Update the simulation state based on dispatch decisions and random passenger arrivals.
+        
+        Args:
+            y: Empty vehicle movement decisions {(v,q,r): 1 if vehicle v moves empty from q to r}
+            Y: Future passenger pickup decisions {(v,q,r): 1 if vehicle v picks up future passenger from q to r}
+            Y_star: Current queue pickup decisions {(v,q,r): 1 if vehicle v picks up current passenger from q to r}
+            gamma_ch: Charging decisions {(v,q): charging rate for vehicle v at node q}
+            gamma_dch: Discharging decisions {(v,q): discharging rate for vehicle v at node q}
+            
+        Returns:
+            Updated w_qr, x_v, t_v, e_v
+        """
+        # Create deep copies to avoid modifying inputs
+        new_w_qr = [row[:] for row in self.w_qr]
+        new_x_v = self.x_v.copy()
+        new_t_v = self.t_v.copy()
+        new_e_v = self.e_v.copy()
+        
+        # Track charging/discharging vehicles at each node
+        charging_vehicles = defaultdict(int)
+        
+        # 1. Process vehicle decisions for available vehicles
+        for v_idx in range(len(self.V)):
+            v = self.V[v_idx]  # Vehicle ID
+            
+            # Skip vehicles that are not yet available
+            if new_t_v[v_idx] > 0:
+                new_t_v[v_idx] -= 1
+                # Check for disallowed movements
+                for q in self.N:
+                    for r in self.N:
+                        if q != r:
+                            if (v, q, r) in y and y[(v, q, r)] > 0:
+                                print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is not available")
+                            if (v, q, r) in Y and Y[(v, q, r)] > 0:
+                                print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is not available")
+                            if (v, q, r) in Y_star and Y_star[(v, q, r)] > 0:
+                                print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but is not available")
+                    if (v, q) in gamma_ch and gamma_ch[(v, q)] > 0:
+                        print(f"Warning: Vehicle {v} tried to charge at {q} but is not available")
+                    if (v, q) in gamma_dch and gamma_dch[(v, q)] > 0:
+                        print(f"Warning: Vehicle {v} tried to discharge at {q} but is not available")
+                continue
+            
+            current_node = new_x_v[v_idx]
+            
+            # Process vehicle movements (empty, with current passengers, or with future passengers)
+            vehicle_moved = False
+            movement_type = None
+            
+            # Check empty movement
+            for q in self.N:
+                for r in self.N:
+                    if q != r and (v, q, r) in y and y[(v, q, r)] == 1:
+                        if q != current_node:
+                            print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is actually at {current_node}")
+                            continue
+                        
+                        # Execute empty movement
+                        new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                        new_x_v[v_idx] = r
+                        energy_consumed = self.B_qr[q-1][r-1]
+                        new_e_v[v_idx] -= energy_consumed
+                        
+                        vehicle_moved = True
+                        movement_type = "empty"
+                        break
+                if vehicle_moved:
+                    break
+            
+            # Check current passenger pickup movement
+            if not vehicle_moved:
+                for q in self.N:
+                    for r in self.N:
+                        if q != r and (v, q, r) in Y_star and Y_star[(v, q, r)] == 1:
+                            if q != current_node:
+                                print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but is actually at {current_node}")
+                                continue
+                            
+                            # Check if there are passengers to pick up
+                            if new_w_qr[q-1][r-1] <= 0:
+                                print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but queue is empty")
+                                continue
+                            
+                            # Execute passenger pickup and movement
+                            new_w_qr[q-1][r-1] -= 1
+                            new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                            new_x_v[v_idx] = r
+                            energy_consumed = self.B_qr[q-1][r-1]
+                            new_e_v[v_idx] -= energy_consumed
+                            
+                            vehicle_moved = True
+                            movement_type = "current_passenger"
+                            break
+                    if vehicle_moved:
+                        break
+            
+            # Check future passenger pickup movement
+            if not vehicle_moved:
+                for q in self.N:
+                    for r in self.N:
+                        if q != r and (v, q, r) in Y and Y[(v, q, r)] == 1:
+                            if q != current_node:
+                                print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is actually at {current_node}")
+                                continue
+                            
+                            # For future passengers, we assume they arrive and are immediately picked up
+                            # This is a simplification - in reality, timing would need to be coordinated
+                            new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                            new_x_v[v_idx] = r
+                            energy_consumed = self.B_qr[q-1][r-1]
+                            new_e_v[v_idx] -= energy_consumed
+                            
+                            vehicle_moved = True
+                            movement_type = "future_passenger"
+                            break
+                    if vehicle_moved:
+                        break
+            
+            # Check energy constraints after movement
+            if vehicle_moved and new_e_v[v_idx] < self.e_min:
+                print(f"Warning: Vehicle {v} energy fell below minimum after {movement_type} movement ({new_e_v[v_idx]} < {self.e_min})")
+                new_e_v[v_idx] = self.e_min
+            
+            # Process charging if vehicle didn't move
+            if not vehicle_moved:
+                for q in self.N:
+                    if (v, q) in gamma_ch and gamma_ch[(v, q)] > 0:
+                        if q != current_node:
+                            print(f"Warning: Vehicle {v} tried to charge at {q} but is actually at {current_node}")
+                            continue
+                        
+                        # Check charging station capacity
+                        charging_vehicles[q] += 1
+                        if charging_vehicles[q] > self.N_q[q-1]:
+                            print(f"Warning: Charging capacity exceeded at node {q}")
+                            continue
+                        
+                        # Update energy from charging
+                        energy_gained = gamma_ch[(v, q)] * self.Gamma_ch
+                        new_e_v[v_idx] += energy_gained
+                        
+                        # Check if energy went above maximum
+                        if new_e_v[v_idx] > self.e_max:
+                            print(f"Warning: Vehicle {v} energy exceeded maximum ({new_e_v[v_idx]} > {self.e_max})")
+                            new_e_v[v_idx] = self.e_max
+            
+            # Process discharging if vehicle didn't move
+            if not vehicle_moved:
+                for q in self.N:
+                    if (v, q) in gamma_dch and gamma_dch[(v, q)] > 0:
+                        if q != current_node:
+                            print(f"Warning: Vehicle {v} tried to discharge at {q} but is actually at {current_node}")
+                            continue
+                        
+                        # Check discharging station capacity
+                        charging_vehicles[q] += 1
+                        if charging_vehicles[q] > self.N_q[q-1]:
+                            print(f"Warning: Discharging capacity exceeded at node {q}")
+                            continue
+                        
+                        # Update energy from discharging
+                        energy_lost = gamma_dch[(v, q)] * self.Gamma_dch
+                        new_e_v[v_idx] -= energy_lost
+                        
+                        # Check if energy went below minimum
+                        if new_e_v[v_idx] < self.e_min:
+                            print(f"Warning: Vehicle {v} energy fell below minimum ({new_e_v[v_idx]} < {self.e_min})")
+                            new_e_v[v_idx] = self.e_min
+        
+        # 2. Generate random new passenger arrivals (Poisson distribution)
+        for q_idx, q in enumerate(self.N):
+            for r_idx, r in enumerate(self.N):
+                if q != r and self.d_qr[q_idx][r_idx] > 0:
+                    # Generate Poisson random number with mean d_qr[q_idx][r_idx]
+                    new_arrivals = np.random.poisson(self.d_qr[q_idx][r_idx])
+                    new_w_qr[q_idx][r_idx] += new_arrivals
+        
+        return new_w_qr, new_x_v, new_t_v, new_e_v
+    
+    def _record_state(self, decisions):
+        """
+        Record the current simulation state in history.
+        """
+        self.history['time'].append(self.current_time)
+        self.history['queue_lengths'].append([row[:] for row in self.w_qr])
+        self.history['vehicle_locations'].append(self.x_v.copy())
+        self.history['vehicle_availability'].append(self.t_v.copy())
+        self.history['vehicle_energy'].append(self.e_v.copy())
+        self.history['decisions'].append(decisions)
+    
+    def get_summary_statistics(self):
+        """
+        Calculate summary statistics from the simulation history.
+        """
+        if not self.history['time']:
+            return "No simulation history available."
+        
+        total_passengers_served = 0
+        total_future_passengers_served = 0
+        total_current_passengers_served = 0
+        total_charging_events = 0
+        total_discharging_events = 0
+        total_empty_movements = 0
+        
+        for t in range(1, len(self.history['time'])):
+            decisions = self.history['decisions'][t]
+            if decisions:
+                total_empty_movements += len(decisions['y'])
+                total_future_passengers_served += len(decisions['Y'])
+                total_current_passengers_served += len(decisions['Y_star'])
+                total_charging_events += len(decisions['gamma_ch'])
+                total_discharging_events += len(decisions['gamma_dch'])
+        
+        total_passengers_served = total_future_passengers_served + total_current_passengers_served
+        
+        # Calculate average queue lengths over time
+        avg_queue_lengths = []
+        for queues in self.history['queue_lengths']:
+            total = sum(sum(row) for row in queues)
+            # Only count valid O-D pairs (exclude diagonal)
+            valid_pairs = len(self.N) * (len(self.N) - 1)
+            avg_queue_lengths.append(total / valid_pairs if valid_pairs > 0 else 0)
+        
+        # Calculate average energy levels over time
+        avg_energy_levels = []
+        for energies in self.history['vehicle_energy']:
+            avg_energy_levels.append(sum(energies) / len(self.V))
+        
+        return {
+            'total_time_steps': len(self.history['time']) - 1,
+            'total_passengers_served': total_passengers_served,
+            'total_current_passengers_served': total_current_passengers_served,
+            'total_future_passengers_served': total_future_passengers_served,
+            'total_charging_events': total_charging_events,
+            'total_discharging_events': total_discharging_events,
+            'total_empty_movements': total_empty_movements,
+            'avg_passengers_per_step': total_passengers_served / (len(self.history['time']) - 1) if len(self.history['time']) > 1 else 0,
+            'avg_queue_lengths': avg_queue_lengths,
+            'avg_energy_levels': avg_energy_levels
+        }
