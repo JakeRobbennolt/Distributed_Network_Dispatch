@@ -1,6 +1,5 @@
 import gurobipy as gp
 from gurobipy import GRB
-
 from typing import Dict, List, Tuple, Set
 
 class CentralizedDispatch:
