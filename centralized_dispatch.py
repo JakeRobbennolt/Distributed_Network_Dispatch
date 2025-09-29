@@ -1,3 +1,4 @@
+import math
 import gurobipy as gp
 from gurobipy import GRB
 from typing import Dict, List, Tuple, Set
@@ -19,6 +20,7 @@ class CentralizedDispatch:
                  e_min: float,                 # Minimum energy level for each vehicle
                  e_max: float,                 # Maximum energy capacity for each vehicle
                  T: int,                       # Time horizon
+                 timestep: int,                # Time step in seconds
                  mu_w: float = 1.0,            # Weight for pressure term
                  mu_Y: float = 1.0,            # Weight for passenger service value
                  mu_ch: float = 1.0,           # Weight for charging cost
@@ -26,8 +28,11 @@ class CentralizedDispatch:
                  mu_T: float = 1.0,            # Weight for time-sensitive service
                  time_limit: int = None,       # Time limit for optimization (seconds)
                  mip_gap: float = 0.01,        # MIP gap tolerance
+                 NumFocus: int = 3,            # Numeric focus for solution quality
+                 intTol: float = 1e-9,         # Integer feasibility tolerance
+                 feasTol: float = 1e-9,        # Feasibility tolerance
                  threads: int = None,          # Number of threads
-                 verbose: bool = False):        # Whether to display solver output
+                 verbose: bool = False):       # Whether to display solver output
         """
         Initialize the Maximum Stability Dispatch optimizer.
         """
@@ -42,6 +47,7 @@ class CentralizedDispatch:
         self.e_min = e_min
         self.e_max = e_max
         self.T = T
+        self.timestep = timestep
         
         # Weights for objective function
         self.mu_w = mu_w
@@ -53,6 +59,10 @@ class CentralizedDispatch:
         # Solver parameters
         self.time_limit = time_limit
         self.mip_gap = mip_gap
+        self.NumFocus  = NumFocus
+        self.intTol  = intTol
+        self.feasTol = feasTol
+        
         self.threads = threads
         self.verbose = verbose
         
@@ -79,6 +89,14 @@ class CentralizedDispatch:
             self.model.setParam('Threads', self.threads)
         if not self.verbose:
             self.model.setParam('OutputFlag', 0)
+            
+        # Solution quality parameters
+        if self.NumFocus is not None:
+            self.model.setParam('NumericFocus', self.NumFocus)  # Highest precision
+        if self.intTol is not None:
+            self.model.setParam('IntFeasTol', self.intTol)  # Tighter integer feasibility
+        if self.feasTol is not None:
+            self.model.setParam('FeasibilityTol', self.feasTol)  # Tighter feasibility tolerance
         
         # Create decision variables
         self._create_variables()
@@ -251,14 +269,14 @@ class CentralizedDispatch:
                     # Inflow from other nodes
                     inflow_expr = gp.LinExpr()
                     for s in self.N:
-                        if s != q and tau + 1 - self.C_qr[s-1][q-1] >= 0:
+                        if s != q and tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep) >= 0:
                             # Add all types of arrivals: Y_star, Y, and y
-                            if (v, s, q, tau + 1 - self.C_qr[s-1][q-1]) in self.vars['Y_star']:
-                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - self.C_qr[s-1][q-1]])
-                            if (v, s, q, tau + 1 - self.C_qr[s-1][q-1]) in self.vars['Y']:
-                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - self.C_qr[s-1][q-1]])
-                            if (v, s, q, tau + 1 - self.C_qr[s-1][q-1]) in self.vars['y']:
-                                inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - self.C_qr[s-1][q-1]])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['Y_star']:
+                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['Y']:
+                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['y']:
+                                inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
                     
                     # Outflow to other nodes
                     outflow_expr = gp.LinExpr()
@@ -500,7 +518,7 @@ class CentralizedDispatch:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
                         self.constraints['queue_dynamics'][q, r, tau] = self.model.addConstr(
-                            self.vars['w'][q, r, tau + 1] == self.vars['w'][q, r, tau] + d_qr[q-1][r-1] - pickup_expr,
+                            self.vars['w'][q, r, tau + 1] == self.vars['w'][q, r, tau] + d_qr[q-1][r-1]*self.timestep - pickup_expr,
                             name=f"queue_dynamics_{q}_{r}_{tau}"
                         )
         
@@ -540,7 +558,7 @@ class CentralizedDispatch:
         obj_expr = gp.LinExpr()
         
         # Updated objective function as per new formulation
-        for tau in range(1, self.T + 1):  # tau from 1 to T
+        for tau in range(self.T + 1):  # tau from 1 to T
             # Term 1: Pressure term (μ_w * w_qr(t) * Y*_qr^v(t + τ))
             for q in self.N:
                 for r in self.N:
@@ -575,7 +593,7 @@ class CentralizedDispatch:
                     if q != r:
                         for v in self.V:
                             if (v, q, r, tau) in self.vars['Y_star']:
-                                obj_expr.add(self.mu_T * self.vars['Y_star'][v, q, r, tau] / tau)
+                                obj_expr.add(self.mu_T * self.vars['Y_star'][v, q, r, tau] / (tau+1))  # Avoid division by zero
         
         # Normalize by time horizon
         obj_expr = obj_expr * (1.0 / self.T)

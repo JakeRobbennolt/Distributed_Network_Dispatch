@@ -1,4 +1,5 @@
 from centralized_dispatch import CentralizedDispatch
+import math
 import numpy as np
 import pandas as pd
 import time
@@ -22,6 +23,7 @@ class SAEVSimulator:
                  e_min: float,                 # Minimum energy level 
                  e_max: float,                 # Maximum energy capacity 
                  T: int,                       # Time horizon for optimization
+                 timestep: int,                # Time step in seconds
                  mu_w: float = 1.0,            # Weight for pressure term
                  mu_Y: float = 1.0,            # Weight for passenger service value
                  mu_ch: float = 1.0,           # Weight for charging cost
@@ -29,6 +31,9 @@ class SAEVSimulator:
                  mu_T: float = 1.0,            # Weight for time-sensitive service
                  time_limit: int = None,       # Time limit for optimization (seconds)
                  mip_gap: float = 0.01,        # MIP gap tolerance
+                 NumFocus: int = 3,       # Numeric focus for solution quality
+                 intTol: float = 1e-9,         # Integer feasibility tolerance
+                 feasTol: float = 1e-9,        # Feasibility tolerance
                  threads: int = None,          # Number of threads
                  verbose: bool = False,         # Whether to display solver output
                  seed: int = 123):
@@ -49,6 +54,7 @@ class SAEVSimulator:
         self.e_min = e_min
         self.e_max = e_max
         self.T = T
+        self.timestep = timestep
         
         # Store objective weights
         self.mu_w = mu_w
@@ -60,6 +66,10 @@ class SAEVSimulator:
         # Store solver parameters
         self.time_limit = time_limit
         self.mip_gap = mip_gap
+        self.NumFocus  = NumFocus
+        self.intTol  = intTol
+        self.feasTol = feasTol
+
         self.threads = threads
         self.verbose = verbose
         
@@ -99,6 +109,7 @@ class SAEVSimulator:
             e_min=self.e_min,
             e_max=self.e_max,
             T=self.T,
+            timestep=self.timestep,
             mu_w=self.mu_w,
             mu_Y=self.mu_Y,
             mu_ch=self.mu_ch,
@@ -169,8 +180,8 @@ class SAEVSimulator:
         print(f"Starting simulation for {num_steps} time steps...")
         
         for step in range(num_steps):
-            self.current_time += 1
-            print(f"\n--- Time Step {self.current_time} ---")
+            self.current_time += self.timestep
+            print(f"\n--- Time  {self.current_time} ---")
             
             # Solve the dispatch problem
             result = self.optimizer.solve_problem(
@@ -227,8 +238,23 @@ class SAEVSimulator:
         new_t_v = self.t_v.copy()
         new_e_v = self.e_v.copy()
         
-        # Track charging/discharging vehicles at each node
+        # Track vehicle movements and charging
+        movement_stats = {
+            'empty_movements': 0,
+            'current_passenger_movements': 0,
+            'future_passenger_movements': 0
+        }
         charging_vehicles = defaultdict(int)
+        total_charging = 0
+        total_discharging = 0
+
+        # Track total queue length
+        total_queue_length = sum(sum(row) for row in self.w_qr)
+        avg_vehicle_energy = sum(self.e_v) / len(self.e_v)
+
+        print(f"\nSystem State:")
+        print(f"Total Queue Length: {total_queue_length}")
+        print(f"Average Vehicle Energy: {avg_vehicle_energy:.2f}")
         
         # 1. Process vehicle decisions for available vehicles
         for v_idx in range(len(self.V)):
@@ -268,13 +294,14 @@ class SAEVSimulator:
                             continue
                         
                         # Execute empty movement
-                        new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                        new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
                         new_x_v[v_idx] = r
                         energy_consumed = self.B_qr[q-1][r-1]
                         new_e_v[v_idx] -= energy_consumed
                         
                         vehicle_moved = True
                         movement_type = "empty"
+                        movement_stats['empty_movements'] += 1
                         break
                 if vehicle_moved:
                     break
@@ -295,13 +322,14 @@ class SAEVSimulator:
                             
                             # Execute passenger pickup and movement
                             new_w_qr[q-1][r-1] -= 1
-                            new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                            new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
                             new_x_v[v_idx] = r
                             energy_consumed = self.B_qr[q-1][r-1]
                             new_e_v[v_idx] -= energy_consumed
                             
                             vehicle_moved = True
                             movement_type = "current_passenger"
+                            movement_stats['current_passenger_movements'] += 1
                             break
                     if vehicle_moved:
                         break
@@ -312,18 +340,19 @@ class SAEVSimulator:
                     for r in self.N:
                         if q != r and (v, q, r) in Y and Y[(v, q, r)] == 1:
                             if q != current_node:
-                                print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is actually at {current_node}")
+                                print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is not actually at {current_node}")
                                 continue
                             
                             # For future passengers, we assume they arrive and are immediately picked up
                             # This is a simplification - in reality, timing would need to be coordinated
-                            new_t_v[v_idx] = self.C_qr[q-1][r-1] - 1
+                            new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
                             new_x_v[v_idx] = r
                             energy_consumed = self.B_qr[q-1][r-1]
                             new_e_v[v_idx] -= energy_consumed
                             
                             vehicle_moved = True
                             movement_type = "future_passenger"
+                            movement_stats['future_passenger_movements'] += 1
                             break
                     if vehicle_moved:
                         break
@@ -384,8 +413,23 @@ class SAEVSimulator:
             for r_idx, r in enumerate(self.N):
                 if q != r and self.d_qr[q_idx][r_idx] > 0:
                     # Generate Poisson random number with mean d_qr[q_idx][r_idx]
-                    new_arrivals = np.random.poisson(self.d_qr[q_idx][r_idx])
+                    new_arrivals = np.random.poisson(self.d_qr[q_idx][r_idx]*self.timestep)
                     new_w_qr[q_idx][r_idx] += new_arrivals
+        
+        # Print movement statistics
+        print("\nMovement Statistics:")
+        print(f"Available Vehicles: {sum(1 for t in self.t_v if t == 0)}")
+        print(f"Empty Movements: {movement_stats['empty_movements']}")
+        print(f"Current Passenger Movements: {movement_stats['current_passenger_movements']}")
+        print(f"Future Passenger Movements: {movement_stats['future_passenger_movements']}")
+        print(f"Total Charging Vehicles: {sum(1 for v in gamma_ch.values() if v > 0)}")
+        print(f"Total Discharging Vehicles: {sum(1 for v in gamma_dch.values() if v > 0)}")
+        
+        # Energy consistency check between continuous and binary variables
+        charging_continuous = sum(rate for rate in gamma_ch.values())
+        discharging_continuous = sum(rate for rate in gamma_dch.values())
+        print(f"Continuous Charging Rate: {charging_continuous:.2f}")
+        print(f"Continuous Discharging Rate: {discharging_continuous:.2f}")
         
         return new_w_qr, new_x_v, new_t_v, new_e_v
     
@@ -407,6 +451,20 @@ class SAEVSimulator:
         if not self.history['time']:
             return "No simulation history available."
         
+        # Initialize cumulative trackers
+        cumulative_stats = {
+            'time_steps': [],
+            'unserved_queue_length': [],
+            'cumulative_passengers': [],
+            'cumulative_charging_energy': [],
+            'cumulative_discharging_energy': [],
+            'cumulative_net_energy': [],
+            'total_battery_energy': []}
+        
+        charging_energy = 0.0
+        discharging_energy = 0.0
+        cum_passengers = 0
+        
         total_passengers_served = 0
         total_future_passengers_served = 0
         total_current_passengers_served = 0
@@ -415,6 +473,39 @@ class SAEVSimulator:
         total_empty_movements = 0
         
         for t in range(1, len(self.history['time'])):
+            cumulative_stats['time_steps'].append(t)
+            
+            # Calculate total unserved queue length at this time
+            queue_length = sum(sum(row) for row in self.history['queue_lengths'][t])
+            cumulative_stats['unserved_queue_length'].append(queue_length)
+            
+            # Calculate cumulative passengers served
+            if t > 0 and self.history['decisions'][t]:
+                decisions = self.history['decisions'][t]
+                passengers = (len(decisions['Y']) + len(decisions['Y_star']))
+                cum_passengers += passengers
+                
+                # Calculate energy changes from all sources
+                charging_energy += sum(
+                    rate * self.Gamma_ch
+                    for rate in decisions['gamma_ch'].values()
+                )
+                discharging_energy += sum(
+                    rate * self.Gamma_dch
+                    for rate in decisions['gamma_dch'].values()
+                )
+                net_energy = charging_energy - discharging_energy
+                
+            cumulative_stats['cumulative_passengers'].append(cum_passengers)
+            cumulative_stats['cumulative_charging_energy'].append(charging_energy)
+            cumulative_stats['cumulative_discharging_energy'].append(discharging_energy)
+            cumulative_stats['cumulative_net_energy'].append(net_energy)
+            
+            # Track total system energy
+            total_energy = sum(self.history['vehicle_energy'][t])
+            cumulative_stats['total_battery_energy'].append(total_energy)
+
+            # Update total statistics 
             decisions = self.history['decisions'][t]
             if decisions:
                 total_empty_movements += len(decisions['y'])
@@ -448,5 +539,6 @@ class SAEVSimulator:
             'total_empty_movements': total_empty_movements,
             'avg_passengers_per_step': total_passengers_served / (len(self.history['time']) - 1) if len(self.history['time']) > 1 else 0,
             'avg_queue_lengths': avg_queue_lengths,
-            'avg_energy_levels': avg_energy_levels
+            'avg_energy_levels': avg_energy_levels,
+            'cumulative_stats': cumulative_stats
         }
