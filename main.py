@@ -1,18 +1,21 @@
 from simulator import SAEVSimulator
 from read_network import get_network
+from time_plots import plot_time_series
 import numpy as np
 import pandas as pd
 import time
 import matplotlib.pyplot as plt
 from typing import Dict, List, Tuple, Set
-from time_plots import plot_time_series
+import os
+
+# Python Interpreter microsoft store on CVEN, Distributed_env on Jake
 
 seed = 827
 np.random.seed(seed)
 
 # Define the problem parameters
 #roadway_network
-num_vehicles = 50 # Number of vehicles
+num_vehicles = 2 # Number of vehicles
 
 Gamma_ch = 50/3600 # Charging rate (kw/3600 seconds)
 Gamma_dch = 50/3600 # Discharging rate (kw/3600 seconds)
@@ -75,7 +78,7 @@ e_v = np.random.uniform(20, 80, size=len(vehicles)).tolist()  # Random energy le
 simulator.initialize_simulation(w_qr, d_qr, x_v, t_v, e_v)
 
 # Run the simulation for 10 time steps
-history = simulator.simulate(10)
+history = simulator.simulate(50)
 
 # Get summary statistics
 stats = simulator.get_summary_statistics()
@@ -94,12 +97,16 @@ print(f"▶ Avg. Passengers/Step: {stats['avg_passengers_per_step']:.2f}")
 print("=" * 25)
 
 
+base_path = os.path.dirname(os.path.abspath(__file__))
+passenger_path = os.path.join(base_path, 'time_figures', 'passenger_metrics.png')
+energy_path = os.path.join(base_path, 'time_figures', 'energy_metrics.png')
+
 # Plot passenger and queue metrics
 plot_time_series(
     stats,
     ['unserved_queue_length', 'cumulative_passengers'],
     title='Passenger Service Metrics Over Time',
-    save_path='c:/Users/jaker/OneDrive/Desktop/Sparta/Dissertation/Distributed_Network_Dispatch/time_figures/passenger_metrics.png'
+    save_path=passenger_path
 )
 
 # Plot energy metrics
@@ -107,5 +114,5 @@ plot_time_series(
     stats,
     ['cumulative_charging_energy', 'cumulative_discharging_energy', 'cumulative_net_energy', 'total_battery_energy'],
     title='Energy Metrics Over Time',
-    save_path='c:/Users/jaker/OneDrive/Desktop/Sparta/Dissertation/Distributed_Network_Dispatch/time_figures/energy_metrics.png'
+    save_path=energy_path
 )
