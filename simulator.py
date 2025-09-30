@@ -257,15 +257,14 @@ class SAEVSimulator:
         print(f"Average Vehicle Energy: {avg_vehicle_energy:.2f}")
         
         # 1. Process vehicle decisions for available vehicles
-        for v_idx in range(len(self.V)):
-            v = self.V[v_idx]  # Vehicle ID
+        for v in range(len(self.V)):
             
             # Skip vehicles that are not yet available
-            if new_t_v[v_idx] > 0:
-                new_t_v[v_idx] -= 1
+            if new_t_v[v] > 0:
+                new_t_v[v] -= 1
                 # Check for disallowed movements
-                for q in self.N:
-                    for r in self.N:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r:
                             if (v, q, r) in y and y[(v, q, r)] > 0:
                                 print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is not available")
@@ -279,25 +278,25 @@ class SAEVSimulator:
                         print(f"Warning: Vehicle {v} tried to discharge at {q} but is not available")
                 continue
             
-            current_node = new_x_v[v_idx]
+            current_node = new_x_v[v]
             
             # Process vehicle movements (empty, with current passengers, or with future passengers)
             vehicle_moved = False
             movement_type = None
             
             # Check empty movement
-            for q in self.N:
-                for r in self.N:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r and (v, q, r) in y and y[(v, q, r)] == 1:
                         if q != current_node:
                             print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is actually at {current_node}")
                             continue
                         
                         # Execute empty movement
-                        new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
-                        new_x_v[v_idx] = r
-                        energy_consumed = self.B_qr[q-1][r-1]
-                        new_e_v[v_idx] -= energy_consumed
+                        new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
+                        new_x_v[v] = r
+                        energy_consumed = self.B_qr[q][r]
+                        new_e_v[v] -= energy_consumed
                         
                         vehicle_moved = True
                         movement_type = "empty"
@@ -308,24 +307,24 @@ class SAEVSimulator:
             
             # Check current passenger pickup movement
             if not vehicle_moved:
-                for q in self.N:
-                    for r in self.N:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r and (v, q, r) in Y_star and Y_star[(v, q, r)] == 1:
                             if q != current_node:
                                 print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but is actually at {current_node}")
                                 continue
                             
                             # Check if there are passengers to pick up
-                            if new_w_qr[q-1][r-1] <= 0:
+                            if new_w_qr[q][r] <= 0:
                                 print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but queue is empty")
                                 continue
                             
                             # Execute passenger pickup and movement
-                            new_w_qr[q-1][r-1] -= 1
-                            new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
-                            new_x_v[v_idx] = r
-                            energy_consumed = self.B_qr[q-1][r-1]
-                            new_e_v[v_idx] -= energy_consumed
+                            new_w_qr[q][r] -= 1
+                            new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
+                            new_x_v[v] = r
+                            energy_consumed = self.B_qr[q][r]
+                            new_e_v[v] -= energy_consumed
                             
                             vehicle_moved = True
                             movement_type = "current_passenger"
@@ -336,8 +335,8 @@ class SAEVSimulator:
             
             # Check future passenger pickup movement
             if not vehicle_moved:
-                for q in self.N:
-                    for r in self.N:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r and (v, q, r) in Y and Y[(v, q, r)] == 1:
                             if q != current_node:
                                 print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is not actually at {current_node}")
@@ -345,10 +344,10 @@ class SAEVSimulator:
                             
                             # For future passengers, we assume they arrive and are immediately picked up
                             # This is a simplification - in reality, timing would need to be coordinated
-                            new_t_v[v_idx] = math.ceil(self.C_qr[q-1][r-1]/self.timestep) - 1
-                            new_x_v[v_idx] = r
-                            energy_consumed = self.B_qr[q-1][r-1]
-                            new_e_v[v_idx] -= energy_consumed
+                            new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
+                            new_x_v[v] = r
+                            energy_consumed = self.B_qr[q][r]
+                            new_e_v[v] -= energy_consumed
                             
                             vehicle_moved = True
                             movement_type = "future_passenger"
@@ -358,13 +357,13 @@ class SAEVSimulator:
                         break
             
             # Check energy constraints after movement
-            if vehicle_moved and new_e_v[v_idx] < self.e_min:
-                print(f"Warning: Vehicle {v} energy fell below minimum after {movement_type} movement ({new_e_v[v_idx]} < {self.e_min})")
-                new_e_v[v_idx] = self.e_min
+            if vehicle_moved and new_e_v[v] < self.e_min:
+                print(f"Warning: Vehicle {v} energy fell below minimum after {movement_type} movement ({new_e_v[v]} < {self.e_min})")
+                new_e_v[v] = self.e_min
             
             # Process charging if vehicle didn't move
             if not vehicle_moved:
-                for q in self.N:
+                for q in range(len(self.N)):
                     if (v, q) in gamma_ch and gamma_ch[(v, q)] > 0:
                         if q != current_node:
                             print(f"Warning: Vehicle {v} tried to charge at {q} but is actually at {current_node}")
@@ -372,22 +371,22 @@ class SAEVSimulator:
                         
                         # Check charging station capacity
                         charging_vehicles[q] += 1
-                        if charging_vehicles[q] > self.N_q[q-1]:
+                        if charging_vehicles[q] > self.N_q[q]:
                             print(f"Warning: Charging capacity exceeded at node {q}")
                             continue
                         
                         # Update energy from charging
                         energy_gained = gamma_ch[(v, q)] * self.Gamma_ch
-                        new_e_v[v_idx] += energy_gained
+                        new_e_v[v] += energy_gained
                         
                         # Check if energy went above maximum
-                        if new_e_v[v_idx] > self.e_max:
-                            print(f"Warning: Vehicle {v} energy exceeded maximum ({new_e_v[v_idx]} > {self.e_max})")
-                            new_e_v[v_idx] = self.e_max
+                        if new_e_v[v] > self.e_max:
+                            print(f"Warning: Vehicle {v} energy exceeded maximum ({new_e_v[v]} > {self.e_max})")
+                            new_e_v[v] = self.e_max
             
             # Process discharging if vehicle didn't move
             if not vehicle_moved:
-                for q in self.N:
+                for q in range(len(self.N)):
                     if (v, q) in gamma_dch and gamma_dch[(v, q)] > 0:
                         if q != current_node:
                             print(f"Warning: Vehicle {v} tried to discharge at {q} but is actually at {current_node}")
@@ -395,26 +394,26 @@ class SAEVSimulator:
                         
                         # Check discharging station capacity
                         charging_vehicles[q] += 1
-                        if charging_vehicles[q] > self.N_q[q-1]:
+                        if charging_vehicles[q] > self.N_q[q]:
                             print(f"Warning: Discharging capacity exceeded at node {q}")
                             continue
                         
                         # Update energy from discharging
                         energy_lost = gamma_dch[(v, q)] * self.Gamma_dch
-                        new_e_v[v_idx] -= energy_lost
+                        new_e_v[v] -= energy_lost
                         
                         # Check if energy went below minimum
-                        if new_e_v[v_idx] < self.e_min:
-                            print(f"Warning: Vehicle {v} energy fell below minimum ({new_e_v[v_idx]} < {self.e_min})")
-                            new_e_v[v_idx] = self.e_min
+                        if new_e_v[v] < self.e_min:
+                            print(f"Warning: Vehicle {v} energy fell below minimum ({new_e_v[v]} < {self.e_min})")
+                            new_e_v[v] = self.e_min
         
         # 2. Generate random new passenger arrivals (Poisson distribution)
-        for q_idx, q in enumerate(self.N):
-            for r_idx, r in enumerate(self.N):
-                if q != r and self.d_qr[q_idx][r_idx] > 0:
-                    # Generate Poisson random number with mean d_qr[q_idx][r_idx]
-                    new_arrivals = np.random.poisson(self.d_qr[q_idx][r_idx]*self.timestep)
-                    new_w_qr[q_idx][r_idx] += new_arrivals
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
+                if q != r and self.d_qr[q][r] > 0:
+                    # Generate Poisson random number with mean d_qr[q][r]
+                    new_arrivals = np.random.poisson(self.d_qr[q][r]*self.timestep)
+                    new_w_qr[q][r] += new_arrivals
         
         # Print movement statistics
         print("\nMovement Statistics:")

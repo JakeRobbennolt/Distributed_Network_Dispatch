@@ -123,9 +123,9 @@ class CentralizedDispatch:
         """
         # y_qr^v(t+τ) - Vehicle movement variables (empty movement)
         y = {}
-        for v in self.V:
-            for q in self.N:
-                for r in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:  # No self-loops for empty movement
                         for tau in range(self.T + 1):
                             y[v, q, r, tau] = self.model.addVar(
@@ -136,9 +136,9 @@ class CentralizedDispatch:
         
         # Y_qr^v(t+τ) - Future passenger pickup variables
         Y = {}
-        for v in self.V:
-            for q in self.N:
-                for r in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:  # No self-loops for passenger trips
                         for tau in range(self.T + 1):
                             Y[v, q, r, tau] = self.model.addVar(
@@ -149,9 +149,9 @@ class CentralizedDispatch:
         
         # Y*_qr^v(t+τ) - Current queue passenger pickup variables
         Y_star = {}
-        for v in self.V:
-            for q in self.N:
-                for r in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:  # No self-loops for passenger trips
                         for tau in range(self.T + 1):
                             Y_star[v, q, r, tau] = self.model.addVar(
@@ -162,8 +162,8 @@ class CentralizedDispatch:
         
         # γ_q,ch^v(t+τ) - Continuous charging decision variables
         gamma_ch = {}
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     gamma_ch[v, q, tau] = self.model.addVar(
                         vtype=GRB.CONTINUOUS,
@@ -175,8 +175,8 @@ class CentralizedDispatch:
         
         # γ_q,dch^v(t+τ) - Continuous discharging decision variables
         gamma_dch = {}
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     gamma_dch[v, q, tau] = self.model.addVar(
                         vtype=GRB.CONTINUOUS,
@@ -188,8 +188,8 @@ class CentralizedDispatch:
         
         # γ̂_q,ch^v(t+τ) - Binary charging decision variables
         gamma_hat_ch = {}
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     gamma_hat_ch[v, q, tau] = self.model.addVar(
                         vtype=GRB.BINARY,
@@ -199,8 +199,8 @@ class CentralizedDispatch:
         
         # γ̂_q,dch^v(t+τ) - Binary discharging decision variables
         gamma_hat_dch = {}
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     gamma_hat_dch[v, q, tau] = self.model.addVar(
                         vtype=GRB.BINARY,
@@ -210,8 +210,8 @@ class CentralizedDispatch:
         
         # x_q^v(t+τ) - Vehicle location variables
         x = {}
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     x[v, q, tau] = self.model.addVar(
                         vtype=GRB.BINARY,
@@ -221,8 +221,8 @@ class CentralizedDispatch:
         
         # w_qr(t+τ) - Queue length variables
         w = {}
-        for q in self.N:
-            for r in self.N:
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
                 if q != r:  # Only need queues for different O-D pairs
                     for tau in range(self.T + 1):
                         w[q, r, tau] = self.model.addVar(
@@ -234,7 +234,7 @@ class CentralizedDispatch:
         
         # e^v(t+τ) - Energy level variables
         e = {}
-        for v in self.V:
+        for v in range(len(self.V)):
             for tau in range(self.T + 1):
                 e[v, tau] = self.model.addVar(
                     vtype=GRB.CONTINUOUS,
@@ -263,24 +263,24 @@ class CentralizedDispatch:
         }
         
         # Vehicle flow conservation constraints (ConstM1) - Updated formulation
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T):  # tau from 0 to T-1
                     # Inflow from other nodes
                     inflow_expr = gp.LinExpr()
-                    for s in self.N:
-                        if s != q and tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep) >= 0:
+                    for s in range(len(self.N)):
+                        if s != q and tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep) >= 0:
                             # Add all types of arrivals: Y_star, Y, and y
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['Y_star']:
-                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['Y']:
-                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)) in self.vars['y']:
-                                inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s-1][q-1]/self.timestep)])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y_star']:
+                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y']:
+                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
+                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['y']:
+                                inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
                     
                     # Outflow to other nodes
                     outflow_expr = gp.LinExpr()
-                    for r in self.N:
+                    for r in range(len(self.N)):
                         if r != q:
                             # Add all types of departures: Y_star, Y, and y
                             if (v, q, r, tau) in self.vars['Y_star']:
@@ -296,25 +296,25 @@ class CentralizedDispatch:
                     )
         
         # Energy dynamics constraints (gamma) - Updated formulation
-        for v in self.V:
+        for v in range(len(self.V)):
             for tau in range(self.T):  # tau from 0 to T-1
                 energy_expr = gp.LinExpr(self.vars['e'][v, tau])
                 
                 # Subtract energy consumed by all types of travel
-                for q in self.N:
-                    for r in self.N:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r:
                             energy_consumption = 0
                             if (v, q, r, tau) in self.vars['Y_star']:
-                                energy_consumption += self.vars['Y_star'][v, q, r, tau] * self.B_qr[q-1][r-1]
+                                energy_consumption += self.vars['Y_star'][v, q, r, tau] * self.B_qr[q][r]
                             if (v, q, r, tau) in self.vars['Y']:
-                                energy_consumption += self.vars['Y'][v, q, r, tau] * self.B_qr[q-1][r-1]
+                                energy_consumption += self.vars['Y'][v, q, r, tau] * self.B_qr[q][r]
                             if (v, q, r, tau) in self.vars['y']:
-                                energy_consumption += self.vars['y'][v, q, r, tau] * self.B_qr[q-1][r-1]
+                                energy_consumption += self.vars['y'][v, q, r, tau] * self.B_qr[q][r]
                             energy_expr.add(-energy_consumption)
                 
                 # Add energy from charging and subtract from discharging
-                for q in self.N:
+                for q in range(len(self.N)):
                     energy_expr.add(self.vars['gamma_ch'][v, q, tau] * self.Gamma_ch)
                     energy_expr.add(self.vars['gamma_dch'][v, q, tau] * (-self.Gamma_dch))
                 
@@ -324,13 +324,13 @@ class CentralizedDispatch:
                 )
         
         # Vehicle action constraints (ConstM2) - Updated formulation
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     action_expr = gp.LinExpr()
                     
                     # Add all outgoing actions
-                    for r in self.N:
+                    for r in range(len(self.N)):
                         if r != q:
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 action_expr.add(self.vars['Y_star'][v, q, r, tau])
@@ -349,12 +349,12 @@ class CentralizedDispatch:
                     )
         
         # Pickup limit constraints (ConstM3) - Updated formulation
-        for q in self.N:
-            for r in self.N:
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
                 if q != r:
                     for tau in range(self.T + 1):
                         pickup_expr = gp.LinExpr()
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
@@ -366,21 +366,21 @@ class CentralizedDispatch:
                         )
         
         # Charger capacity constraints (NQ)
-        for q in self.N:
+        for q in range(len(self.N)):
             for tau in range(self.T + 1):
                 charge_expr = gp.LinExpr()
-                for v in self.V:
+                for v in range(len(self.V)):
                     charge_expr.add(self.vars['gamma_hat_ch'][v, q, tau])
                     charge_expr.add(self.vars['gamma_hat_dch'][v, q, tau])
                 
                 self.constraints['charger_capacity'][q, tau] = self.model.addConstr(
-                    charge_expr <= self.N_q[q-1],
+                    charge_expr <= self.N_q[q],
                     name=f"charger_capacity_{q}_{tau}"
                 )
         
         # Charging binary constraints (chargedecision)
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     self.constraints['charging_binary'][v, q, tau] = self.model.addConstr(
                         self.vars['gamma_ch'][v, q, tau] <= self.vars['gamma_hat_ch'][v, q, tau],
@@ -388,8 +388,8 @@ class CentralizedDispatch:
                     )
         
         # Discharging binary constraints (dischargedecision)
-        for v in self.V:
-            for q in self.N:
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
                 for tau in range(self.T + 1):
                     self.constraints['discharging_binary'][v, q, tau] = self.model.addConstr(
                         self.vars['gamma_dch'][v, q, tau] <= self.vars['gamma_hat_dch'][v, q, tau],
@@ -423,6 +423,30 @@ class CentralizedDispatch:
         # Solve the model
         self.model.optimize()
         
+        if self.model.status != GRB.OPTIMAL:
+            print("Model is infeasible. Computing IIS...")
+        
+            # Compute the Irreducible Inconsistent Subsystem
+            self.model.computeIIS()
+            
+            # Write IIS to file for detailed analysis
+            self.model.write("infeasible_model.ilp")
+            print("IIS written to infeasible_model.ilp")
+            
+            # Print conflicting constraints
+            print("\nConflicting constraints:")
+            for constr in self.model.getConstrs():
+                if constr.IISConstr:
+                    print(f"  - {constr.ConstrName}")
+            
+            # Print conflicting variable bounds
+            print("\nConflicting variable bounds:")
+            for var in self.model.getVars():
+                if var.IISLB:
+                    print(f"  - {var.VarName} lower bound >= {var.LB}")
+                if var.IISUB:
+                    print(f"  - {var.VarName} upper bound <= {var.UB}")
+            
         # Extract and return the results
         return self._extract_results()
     
@@ -437,12 +461,12 @@ class CentralizedDispatch:
             self.constraints[constraint_type] = {}
         
         # Update initial vehicle locations and availability based on t_v
-        for v_idx, v in enumerate(self.V):
-            arrival_time = t_v[v_idx]
-            target_location = x_v[v_idx]
+        for v in range(len(self.V)):
+            arrival_time = t_v[v]
+            target_location = x_v[v]
             
             # Handle initial vehicle locations
-            for q in self.N:
+            for q in range(len(self.N)):
                 if q == target_location:
                     self.constraints['initial_x'][v, q] = self.model.addConstr(
                         self.vars['x'][v, q, 0] == 1,
@@ -458,9 +482,9 @@ class CentralizedDispatch:
             if arrival_time > 0:
                 # Vehicle cannot be used for any actions before arrival time
                 for tau in range(min(arrival_time, self.T + 1)):
-                    for q in self.N:
+                    for q in range(len(self.N)):
                         # No movement from any node
-                        for r in self.N:
+                        for r in range(len(self.N)):
                             if q != r:
                                 if (v, q, r, tau) in self.vars['y']:
                                     self.constraints['vehicle_availability'][v, q, r, tau, 'y'] = self.model.addConstr(
@@ -490,51 +514,51 @@ class CentralizedDispatch:
                         )
         
         # Update initial energy levels
-        for v_idx, v in enumerate(self.V):
+        for v in range(len(self.V)):
             self.constraints['initial_e'][v] = self.model.addConstr(
-                self.vars['e'][v, 0] == e_v[v_idx],
+                self.vars['e'][v, 0] == e_v[v],
                 name=f"initial_e_{v}"
             )
         
         # Update initial queue lengths
-        for q_idx, q in enumerate(self.N):
-            for r_idx, r in enumerate(self.N):
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
                 if q != r:
                     self.constraints['initial_w'][q, r] = self.model.addConstr(
-                        self.vars['w'][q, r, 0] == w_qr[q_idx][r_idx],
+                        self.vars['w'][q, r, 0] == w_qr[q][r],
                         name=f"initial_w_{q}_{r}"
                     )
         
         # Update queue dynamics constraints (eqw) - Updated formulation
-        for q in self.N:
-            for r in self.N:
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
                 if q != r:
                     for tau in range(self.T):  # tau from 0 to T-1
                         pickup_expr = gp.LinExpr()
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
                         self.constraints['queue_dynamics'][q, r, tau] = self.model.addConstr(
-                            self.vars['w'][q, r, tau + 1] == self.vars['w'][q, r, tau] + d_qr[q-1][r-1]*self.timestep - pickup_expr,
+                            self.vars['w'][q, r, tau + 1] == self.vars['w'][q, r, tau] + d_qr[q][r]*self.timestep - pickup_expr,
                             name=f"queue_dynamics_{q}_{r}_{tau}"
                         )
         
         # Update current queue limit constraints (localW) - New constraint
         self.constraints['current_queue_limit'] = {}
-        for q in self.N:
-            for r in self.N:
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
                 if q != r:
                     pickup_expr = gp.LinExpr()
                     for tau in range(1, self.T + 1):  # tau from 1 to T
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                     
                     self.constraints['current_queue_limit'][q, r] = self.model.addConstr(
-                        pickup_expr <= w_qr[q-1][r-1],
+                        pickup_expr <= w_qr[q][r],
                         name=f"current_queue_limit_{q}_{r}"
                     )
         
@@ -560,38 +584,38 @@ class CentralizedDispatch:
         # Updated objective function as per new formulation
         for tau in range(self.T + 1):  # tau from 1 to T
             # Term 1: Pressure term (μ_w * w_qr(t) * Y*_qr^v(t + τ))
-            for q in self.N:
-                for r in self.N:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
-                                obj_expr.add(self.mu_w * w_qr[q-1][r-1] * self.vars['Y_star'][v, q, r, tau])
+                                obj_expr.add(self.mu_w * w_qr[q][r] * self.vars['Y_star'][v, q, r, tau])
             
             # Term 2: Service value term (μ_Y * (Y*_qr^v(t+τ) + Y_qr^v(t+τ)))
-            for q in self.N:
-                for r in self.N:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y'][v, q, r, tau])
             
             # Term 3: Charging cost term (-μ_ch * γ_q,ch^v(t+τ) * Γ_q,ch^v)
-            for q in self.N:
-                for v in self.V:
+            for q in range(len(self.N)):
+                for v in range(len(self.V)):
                     obj_expr.add(-self.mu_ch * self.vars['gamma_ch'][v, q, tau] * self.Gamma_ch)
             
             # Term 4: Discharging value term (μ_dch * γ_q,dch^v(t+τ) * Γ_q,dch^v)
-            for q in self.N:
-                for v in self.V:
+            for q in range(len(self.N)):
+                for v in range(len(self.V)):
                     obj_expr.add(self.mu_dch * self.vars['gamma_dch'][v, q, tau] * self.Gamma_dch)
             
             # Term 5: Time-sensitive service term (μ_T * Y*_qr^v(t+τ) / τ)
-            for q in self.N:
-                for r in self.N:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
                     if q != r:
-                        for v in self.V:
+                        for v in range(len(self.V)):
                             if (v, q, r, tau) in self.vars['Y_star']:
                                 obj_expr.add(self.mu_T * self.vars['Y_star'][v, q, r, tau] / (tau+1))  # Avoid division by zero
         
@@ -607,9 +631,9 @@ class CentralizedDispatch:
         if self.model.status == GRB.OPTIMAL or self.model.status == GRB.TIME_LIMIT:
             # Extract empty vehicle movement decisions
             y_decisions = {}
-            for v in self.V:
-                for q in self.N:
-                    for r in self.N:
+            for v in range(len(self.V)):
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r and (v, q, r, 0) in self.vars['y']:
                             y_val = self.vars['y'][v, q, r, 0].X
                             if y_val > 0.5:  # Binary variable threshold
@@ -617,9 +641,9 @@ class CentralizedDispatch:
             
             # Extract future passenger pickup decisions
             Y_decisions = {}
-            for v in self.V:
-                for q in self.N:
-                    for r in self.N:
+            for v in range(len(self.V)):
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r and (v, q, r, 0) in self.vars['Y']:
                             Y_val = self.vars['Y'][v, q, r, 0].X
                             if Y_val > 0.5:  # Binary variable threshold
@@ -627,9 +651,9 @@ class CentralizedDispatch:
             
             # Extract current queue passenger pickup decisions
             Y_star_decisions = {}
-            for v in self.V:
-                for q in self.N:
-                    for r in self.N:
+            for v in range(len(self.V)):
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
                         if q != r and (v, q, r, 0) in self.vars['Y_star']:
                             Y_star_val = self.vars['Y_star'][v, q, r, 0].X
                             if Y_star_val > 0.5:  # Binary variable threshold
@@ -637,16 +661,16 @@ class CentralizedDispatch:
             
             # Extract charging decisions
             gamma_ch_decisions = {}
-            for v in self.V:
-                for q in self.N:
+            for v in range(len(self.V)):
+                for q in range(len(self.N)):
                     gamma_ch_val = self.vars['gamma_ch'][v, q, 0].X
                     if gamma_ch_val > 0.01:  # Continuous variable threshold
                         gamma_ch_decisions[(v, q)] = gamma_ch_val
             
             # Extract discharging decisions
             gamma_dch_decisions = {}
-            for v in self.V:
-                for q in self.N:
+            for v in range(len(self.V)):
+                for q in range(len(self.N)):
                     gamma_dch_val = self.vars['gamma_dch'][v, q, 0].X
                     if gamma_dch_val > 0.01:  # Continuous variable threshold
                         gamma_dch_decisions[(v, q)] = gamma_dch_val

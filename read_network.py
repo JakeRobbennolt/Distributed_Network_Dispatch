@@ -75,7 +75,8 @@ def get_network():
     trips_file = "networks/SiouxFalls/SiouxFalls_trips.tntp"
     d_qr = np.array(load_tntp_demand(trips_file))
     total_demand = d_qr.sum()
-    scaling_factor = 10115 / total_demand #match hourly demand of kang and levin
+    #scaling_factor = 10115 / total_demand #match hourly demand of kang and levin
+    scaling_factor = 5000 / total_demand #
     d_qr = d_qr * scaling_factor / 3600  # 3600 seconds in an hour
 
     
