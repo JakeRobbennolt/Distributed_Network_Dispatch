@@ -573,9 +573,9 @@ class CentralizedDispatch:
                     if q != r:
                         for v in self.V:
                             if (v, q, r, tau) in self.vars['Y_star']:
-                                obj_expr.add(self.mu_Y * self.vars['Y_star'][v, q, r, tau])
+                                obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
-                                obj_expr.add(self.mu_Y * self.vars['Y'][v, q, r, tau])
+                                obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y'][v, q, r, tau])
             
             # Term 3: Charging cost term (-μ_ch * γ_q,ch^v(t+τ) * Γ_q,ch^v)
             for q in self.N:
