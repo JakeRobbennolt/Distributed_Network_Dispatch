@@ -50,21 +50,22 @@ class TNCCoordinator:
         if not self.verbose:
             self.model.setParam('OutputFlag', 0)
         
-        # Create eta_bar variables (average across all vehicles) for Y_star and Y
-        eta_bar_Y_star = {}
-        eta_bar_Y = {}
+        # Create eta_bar variables for Y_star_tot (NEW) and Y (unchanged)
+        eta_bar_Y_star_tot = {}  # NEW: Total Y_star variables (no time dimension)
+        eta_bar_Y = {}           # UNCHANGED: Individual timestep Y variables
         
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
+                    # Y_star_tot variables - no time dimension, represents total over all timesteps
+                    eta_bar_Y_star_tot[q, r] = self.model.addVar(
+                        vtype=GRB.CONTINUOUS,
+                        lb=0.0,
+                        name=f"eta_bar_Y_star_tot_{q}_{r}"
+                    )
+                    
+                    # Y variables - still individual timesteps
                     for tau in range(self.T + 1):
-                        eta_bar_Y_star[q, r, tau] = self.model.addVar(
-                            vtype=GRB.CONTINUOUS,
-                            lb=0.0,
-                            ub=1.0,
-                            name=f"eta_bar_Y_star_{q}_{r}_{tau}"
-                        )
-                        
                         eta_bar_Y[q, r, tau] = self.model.addVar(
                             vtype=GRB.CONTINUOUS,
                             lb=0.0,
@@ -72,7 +73,7 @@ class TNCCoordinator:
                             name=f"eta_bar_Y_{q}_{r}_{tau}"
                         )
         
-        self.vars['eta_bar_Y_star'] = eta_bar_Y_star
+        self.vars['eta_bar_Y_star_tot'] = eta_bar_Y_star_tot
         self.vars['eta_bar_Y'] = eta_bar_Y
         
         # Create queue variables w for the constraints
@@ -98,27 +99,28 @@ class TNCCoordinator:
         Create static constraints for the TNC coordinator.
         These will be the queue-related constraints that couple the Y variables.
         """
-        # Constraint: |V| * (eta_bar_Y_star + eta_bar_Y) <= w(t+tau) for pickup capacity
+        # Constraint: |V| * (eta_bar_Y_star_tot) <= total queue capacity
+        # This constraint ensures total pickups don't exceed queue limits
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
                     for tau in range(self.T + 1):
                         pickup_expr = gp.LinExpr()
-                        if (q, r, tau) in self.vars['eta_bar_Y_star']:
-                            pickup_expr.add(len(self.V) * self.vars['eta_bar_Y_star'][q, r, tau])
+                        
+                        # Individual timestep Y pickups
                         if (q, r, tau) in self.vars['eta_bar_Y']:
                             pickup_expr.add(len(self.V) * self.vars['eta_bar_Y'][q, r, tau])
                         
+                        # This constraint applies to each timestep individually
                         self.model.addConstr(
                             pickup_expr <= self.vars['w'][q, r, tau],
-                            name=f"pickup_capacity_{q}_{r}_{tau}"
+                            name=f"pickup_capacity_Y_{q}_{r}_{tau}"
                         )
     
     def update_and_solve_TNC(self, z_avg, dual_vars):
         """
         Update the TNC coordinator with averaged consensus variables and solve.
-        Implements: η̄_{k+1} = argmin_η̄ |V|ρ/2 ||η̄ - z̄_{k+1} - u_k||²
-        subject to: h(|V|η̄) ≤ ω
+        Now handles both Y_star_tot and Y variables.
         """
        
         # Create objective: minimize |V|ρ/2 ||η̄ - z̄ - u̅||²
@@ -127,33 +129,31 @@ class TNCCoordinator:
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
-                    for tau in range(self.T + 1):
-                        # Y_star: use pre-computed average from z_avg
-                        z_avg_key = ('Y_star', q, r, tau)
-                        if z_avg_key in z_avg:
-                            z_bar_Y_star = z_avg[z_avg_key]
+                    # Y_star_tot: use pre-computed average from z_avg (NEW)
+                    z_avg_key = ('Y_star_tot', q, r)
+                    if z_avg_key in z_avg:
+                        z_bar_Y_star_tot = z_avg[z_avg_key]
 
-                            u_key = ('Y_star', q, r, tau)
-                            if u_key in dual_vars:
-                                u_bar_Y_star += dual_vars[u_key]
-                            
-                            # Proximal term: |V|ρ/2 * (η̄ - z̄ - u̅)²
-                            target = z_bar_Y_star + u_bar_Y_star
-                            quad_coeff = len(self.V) * self.rho / 2.0
-                            linear_coeff = -len(self.V) * self.rho * target
-                            
-                            if (q, r, tau) in self.vars['eta_bar_Y_star']:
-                                obj_expr.add(quad_coeff * self.vars['eta_bar_Y_star'][q, r, tau] * self.vars['eta_bar_Y_star'][q, r, tau])
-                                obj_expr.add(linear_coeff * self.vars['eta_bar_Y_star'][q, r, tau])
+                        u_key = ('Y_star_tot', q, r)
+                        u_bar_Y_star_tot = dual_vars.get(u_key, 0.0)
                         
-                        # Y: use pre-computed average from z_avg
+                        # Proximal term: |V|ρ/2 * (η̄ - z̄ - u̅)²
+                        target = z_bar_Y_star_tot + u_bar_Y_star_tot
+                        quad_coeff = len(self.V) * self.rho / 2.0
+                        linear_coeff = -len(self.V) * self.rho * target
+                        
+                        if (q, r) in self.vars['eta_bar_Y_star_tot']:
+                            obj_expr.add(quad_coeff * self.vars['eta_bar_Y_star_tot'][q, r] * self.vars['eta_bar_Y_star_tot'][q, r])
+                            obj_expr.add(linear_coeff * self.vars['eta_bar_Y_star_tot'][q, r])
+                    
+                    # Y: use pre-computed average from z_avg (UNCHANGED)
+                    for tau in range(self.T + 1):
                         z_avg_key = ('Y', q, r, tau)
                         if z_avg_key in z_avg:
                             z_bar_Y = z_avg[z_avg_key]
 
                             u_key = ('Y', q, r, tau)
-                            if u_key in dual_vars:
-                                u_bar_Y += dual_vars[u_key]
+                            u_bar_Y = dual_vars.get(u_key, 0.0)
                             
                             # Proximal term: |V|ρ/2 * (η̄ - z̄ - u̅)²
                             target = z_bar_Y + u_bar_Y
@@ -173,14 +173,17 @@ class TNCCoordinator:
         # Store current solution - convert back to per-vehicle format for compatibility
         if self.model.status == GRB.OPTIMAL or self.model.status == GRB.TIME_LIMIT:
             self.current_eta = {}
+            
             for q in range(len(self.N)):
                 for r in range(len(self.N)):
                     if q != r:
+                        # Y_star_tot variables (NEW)
+                        if (q, r) in self.vars['eta_bar_Y_star_tot']:
+                            key = ('Y_star_tot', q, r)
+                            self.current_eta[key] = self.vars['eta_bar_Y_star_tot'][q, r].X
+                        
+                        # Y variables (UNCHANGED)
                         for tau in range(self.T + 1):
-                            if (q, r, tau) in self.vars['eta_bar_Y_star']:
-                                key = ('Y_star', q, r, tau)
-                                self.current_eta[key] = self.vars['eta_bar_Y_star'][q, r, tau].X
-                            
                             if (q, r, tau) in self.vars['eta_bar_Y']:
                                 key = ('Y', q, r, tau)
                                 self.current_eta[key] = self.vars['eta_bar_Y'][q, r, tau].X
@@ -188,6 +191,7 @@ class TNCCoordinator:
     def update_queue_constraints(self, w_qr, d_qr):
         """
         Update the queue-related constraints with current data.
+        Modified to handle Y_star_tot variables.
         """
         # Remove previous queue constraints
         for constr in self.model.getConstrs():
@@ -203,28 +207,23 @@ class TNCCoordinator:
                         name=f"initial_w_{q}_{r}"
                     )
         
-        # Current queue limit constraints: |V| * eta_bar_Y_star <= w(t) (only for tau >= 1)
+        # Current queue limit constraints: |V| * eta_bar_Y_star_tot <= w(t) (total constraint)
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
-                    pickup_expr = gp.LinExpr()
-                    for tau in range(1, self.T + 1):  # tau from 1 to T
-                        if (q, r, tau) in self.vars['eta_bar_Y_star']:
-                            pickup_expr.add(len(self.V) * self.vars['eta_bar_Y_star'][q, r, tau])
-                    
-                    self.model.addConstr(
-                        pickup_expr <= w_qr[q][r],
-                        name=f"current_queue_limit_{q}_{r}"
-                    )
+                    if (q, r) in self.vars['eta_bar_Y_star_tot']:
+                        self.model.addConstr(
+                            len(self.V) * self.vars['eta_bar_Y_star_tot'][q, r] <= w_qr[q][r],
+                            name=f"current_queue_limit_tot_{q}_{r}"
+                        )
         
-        # Queue dynamics constraints: w(t+tau+1) = w(t+tau) + d*timestep - |V| * (eta_bar_Y_star + eta_bar_Y)
+        # Queue dynamics constraints: w(t+tau+1) = w(t+tau) + d*timestep - |V| * eta_bar_Y
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
                     for tau in range(self.T):  # tau from 0 to T-1
                         pickup_expr = gp.LinExpr()
-                        if (q, r, tau) in self.vars['eta_bar_Y_star']:
-                            pickup_expr.add(len(self.V) * self.vars['eta_bar_Y_star'][q, r, tau])
+                        # Only Y variables affect dynamics (new demand pickups)
                         if (q, r, tau) in self.vars['eta_bar_Y']:
                             pickup_expr.add(len(self.V) * self.vars['eta_bar_Y'][q, r, tau])
                         

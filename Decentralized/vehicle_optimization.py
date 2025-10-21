@@ -34,7 +34,9 @@ class VehicleGroupSubproblem:
         self.mu_dch = mu_dch
         self.mu_T = mu_T
         self.rho = rho
-        
+
+        self.epsilon = np.random.uniform(0.05, 0.15)  # Random between 0.05 and 0.15
+
         # Solver parameters
         self.time_limit = time_limit
         self.mip_gap = mip_gap
@@ -71,6 +73,18 @@ class VehicleGroupSubproblem:
         if not self.verbose:
             self.model.setParam('OutputFlag', 0)
             
+        # Network flow specific parameters
+        self.model.setParam('Method', 2)  # Barrier method for QP
+        self.model.setParam('NetworkAlg', 1)  # Network simplex for LP relaxation
+        self.model.setParam('Cuts', 2)  # Aggressive cuts
+        self.model.setParam('Presolve', 2)  # Aggressive presolve
+        self.model.setParam('PreCrush', 1)  # Enable presolve crushing
+        
+        # For mixed-integer problems with network structure
+        self.model.setParam('MIPFocus', 1)  # Focus on finding feasible solutions quickly
+        self.model.setParam('Heuristics', 0.2)  # More time on heuristics
+        self.model.setParam('NodeMethod', 2)  # Barrier at nodes
+        
         # Solution quality parameters
         if self.NumFocus is not None:
             self.model.setParam('NumericFocus', self.NumFocus)
@@ -78,6 +92,7 @@ class VehicleGroupSubproblem:
             self.model.setParam('IntFeasTol', self.intTol)
         if self.feasTol is not None:
             self.model.setParam('FeasibilityTol', self.feasTol)
+        
         
         # Create decision variables (only for vehicles in this group)
         self._create_variables()
@@ -144,6 +159,19 @@ class VehicleGroupSubproblem:
                                 name=f"Y_star_{v}_{q}_{r}_{tau}"
                             )
         self.vars['Y_star'] = Y_star
+        
+        # Y*_qr_tot^v - Total current queue passenger pickups (sum over all timesteps)
+        Y_star_tot = {}
+        for v in vehicle_set:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
+                    if q != r:
+                        Y_star_tot[v, q, r] = self.model.addVar(
+                            vtype=GRB.CONTINUOUS,
+                            lb=0.0,
+                            name=f"Y_star_tot_{v}_{q}_{r}"
+                        )
+        self.vars['Y_star_tot'] = Y_star_tot
         
         # γ_q,ch^v(t+τ) - Continuous charging decision variables
         gamma_ch = {}
@@ -256,9 +284,44 @@ class VehicleGroupSubproblem:
             'pickup_limit': {},
             'charging_binary': {},
             'discharging_binary': {},
-            'energy_bounds': {}
+            'energy_bounds': {},
+            'charging_station_usage': {},
+            'Y_star_inequality': {},  # New constraint type
+            'Y_inequality': {},  # New constraint type
+            'Y_star_total_definition': {},  # New constraint type
+            'valid_inequalities': {}
         }
         
+        # Y_star total definition constraints - link Y_star_tot to sum of Y_star over time
+        for v in vehicle_set:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
+                    if q != r:
+                        y_star_sum = gp.LinExpr()
+                        for tau in range(self.T + 1):
+                            if (v, q, r, tau) in self.vars['Y_star']:
+                                y_star_sum.add(self.vars['Y_star'][v, q, r, tau])
+                        
+                        self.constraints['Y_star_total_definition'][v, q, r] = self.model.addConstr(
+                            self.vars['Y_star_tot'][v, q, r] == y_star_sum,
+                            name=f"Y_star_total_{v}_{q}_{r}"
+                        )
+        
+        # Y_star total definition constraints - link Y_star_tot to sum of Y_star over time
+        for v in vehicle_set:
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
+                    if q != r:
+                        for tau in range(self.T + 1):
+                            self.constraints['Y_star_inequality'][v, q, r, tau] = self.model.addConstr(
+                                self.vars['Y_star'][v, q, r, tau] <= self.vars['Y'][v, q, r, tau],
+                                name=f"Y_star_inequality_{v}_{q}_{r}_{tau}"
+                            )
+                            self.constraints['Y_inequality'][v, q, r, tau] = self.model.addConstr(
+                                self.vars['Y'][v, q, r, tau] <= self.vars['y'][v, q, r, tau],
+                                name=f"Y_inequality_{v}_{q}_{r}_{tau}"
+                            )
+
         # Vehicle flow conservation constraints (only for vehicles in this group)
         for v in vehicle_set:
             for q in range(len(self.N)):
@@ -267,10 +330,6 @@ class VehicleGroupSubproblem:
                     inflow_expr = gp.LinExpr()
                     for s in range(len(self.N)):
                         if s != q and tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep) >= 0:
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y_star']:
-                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y']:
-                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
                             if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['y']:
                                 inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
                     
@@ -278,10 +337,6 @@ class VehicleGroupSubproblem:
                     outflow_expr = gp.LinExpr()
                     for r in range(len(self.N)):
                         if r != q:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                outflow_expr.add(self.vars['Y_star'][v, q, r, tau])
-                            if (v, q, r, tau) in self.vars['Y']:
-                                outflow_expr.add(self.vars['Y'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['y']:
                                 outflow_expr.add(self.vars['y'][v, q, r, tau])
                     
@@ -300,10 +355,6 @@ class VehicleGroupSubproblem:
                     for r in range(len(self.N)):
                         if q != r:
                             energy_consumption = 0
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                energy_consumption += self.vars['Y_star'][v, q, r, tau] * self.B_qr[q][r]
-                            if (v, q, r, tau) in self.vars['Y']:
-                                energy_consumption += self.vars['Y'][v, q, r, tau] * self.B_qr[q][r]
                             if (v, q, r, tau) in self.vars['y']:
                                 energy_consumption += self.vars['y'][v, q, r, tau] * self.B_qr[q][r]
                             energy_expr.add(-energy_consumption)
@@ -326,10 +377,6 @@ class VehicleGroupSubproblem:
                     
                     for r in range(len(self.N)):
                         if r != q:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                action_expr.add(self.vars['Y_star'][v, q, r, tau])
-                            if (v, q, r, tau) in self.vars['Y']:
-                                action_expr.add(self.vars['Y'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['y']:
                                 action_expr.add(self.vars['y'][v, q, r, tau])
                     
@@ -348,8 +395,6 @@ class VehicleGroupSubproblem:
                     for tau in range(self.T + 1):
                         pickup_expr = gp.LinExpr()
                         for v in vehicle_set:  # Only count vehicles in this group
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
@@ -384,24 +429,73 @@ class VehicleGroupSubproblem:
                         self.vars['gamma_hat_ch'][v, q, tau] + self.vars['gamma_hat_dch'][v, q, tau] == self.vars['gamma_hat_ch_dch'][v, q, tau],
                         name=f"charging_station_usage_{v}_{q}_{tau}"
                     )
+
+            
+        #self._add_valid_inequalities()
+
         self.model.update()
     
-    def update_and_solve_vehicles(self, consensus_vars, z_vars, eta_vars, dual_vars):
+    def update_and_solve_vehicles(self, consensus_vars, z_vars, eta_vars, dual_vars, iteration):
         """
         Update the vehicle group subproblem with ADMM variables and solve.
         """
         # Only update ADMM proximal terms (not the base model data)
-        self._update_proximal_terms(consensus_vars, z_vars, eta_vars, dual_vars)
+        if iteration == 0:
+            self.model.setObjective(self.base_objective, GRB.MAXIMIZE)
+            self.model.update()
+        else:
+            self._update_proximal_terms(consensus_vars, z_vars, eta_vars, dual_vars)
         
         # Solve the model
         self.model.optimize()
         
+        # Print optimization status and feasibility
+        status_map = {
+            GRB.OPTIMAL: "OPTIMAL",
+            GRB.INFEASIBLE: "INFEASIBLE", 
+            GRB.INF_OR_UNBD: "INFEASIBLE_OR_UNBOUNDED",
+            GRB.UNBOUNDED: "UNBOUNDED",
+            GRB.CUTOFF: "CUTOFF",
+            GRB.ITERATION_LIMIT: "ITERATION_LIMIT",
+            GRB.NODE_LIMIT: "NODE_LIMIT", 
+            GRB.TIME_LIMIT: "TIME_LIMIT",
+            GRB.SOLUTION_LIMIT: "SOLUTION_LIMIT",
+            GRB.INTERRUPTED: "INTERRUPTED",
+            GRB.NUMERIC: "NUMERIC_ISSUES",
+            GRB.SUBOPTIMAL: "SUBOPTIMAL",
+            GRB.INPROGRESS: "IN_PROGRESS"
+        }
+        
+        status_name = status_map.get(self.model.status, f"UNKNOWN({self.model.status})")
+        
+        if self.verbose or self.model.status not in [GRB.OPTIMAL, GRB.TIME_LIMIT]:
+            print(f"Group {self.group_id} optimization status: {status_name}")
+            
+            if hasattr(self.model, 'objVal') and self.model.status == GRB.OPTIMAL:
+                print(f"  Objective value: {self.model.objVal:.6f}")
+            elif self.model.status == GRB.TIME_LIMIT:
+                if hasattr(self.model, 'objVal'):
+                    print(f"  Best objective found: {self.model.objVal:.6f}")
+                print(f"  MIP gap: {self.model.MIPGap:.4f}")
+            elif self.model.status == GRB.INFEASIBLE:
+                print(f"  Problem is INFEASIBLE - no feasible solution exists")
+                # Optionally compute IIS (Irreducible Inconsistent Subsystem)
+                if self.verbose:
+                    try:
+                        self.model.computeIIS()
+                        print(f"  Computing IIS to identify conflicting constraints...")
+                        iis_constrs = [c.constrName for c in self.model.getConstrs() if c.IISConstr]
+                        if iis_constrs:
+                            print(f"  Conflicting constraints: {iis_constrs[:5]}...")  # Show first 5
+                    except:
+                        print(f"  Could not compute IIS")
+        
+
         # Extract and store the current solution
         if self.model.status == GRB.OPTIMAL or self.model.status == GRB.TIME_LIMIT:
             self.current_solution = self._extract_solution()
         else:
-            if self.verbose:
-                print(f"Vehicle group {self.group_id} subproblem is infeasible or error occurred")
+            print(f"Vehicle group {self.group_id} subproblem is infeasible or error occurred")
             self.current_solution = {}
 
     def update_model_data(self, w_qr, d_qr, x_v, t_v, e_v):
@@ -444,16 +538,6 @@ class VehicleGroupSubproblem:
                                         self.vars['y'][v, q, r, tau] == 0,
                                         name=f"no_movement_y_{v}_{q}_{r}_{tau}"
                                     )
-                                if (v, q, r, tau) in self.vars['Y']:
-                                    self.constraints['vehicle_availability'][v, q, r, tau, 'Y'] = self.model.addConstr(
-                                        self.vars['Y'][v, q, r, tau] == 0,
-                                        name=f"no_movement_Y_{v}_{q}_{r}_{tau}"
-                                    )
-                                if (v, q, r, tau) in self.vars['Y_star']:
-                                    self.constraints['vehicle_availability'][v, q, r, tau, 'Y_star'] = self.model.addConstr(
-                                        self.vars['Y_star'][v, q, r, tau] == 0,
-                                        name=f"no_movement_Y_star_{v}_{q}_{r}_{tau}"
-                                    )
                         
                         self.constraints['vehicle_availability'][v, q, tau, 'ch'] = self.model.addConstr(
                             self.vars['gamma_hat_ch'][v, q, tau] == 0,
@@ -488,8 +572,6 @@ class VehicleGroupSubproblem:
                     for tau in range(self.T):
                         pickup_expr = gp.LinExpr()
                         for v in vehicle_set:  # Only count vehicles in this group
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
@@ -525,57 +607,63 @@ class VehicleGroupSubproblem:
     def _update_proximal_terms(self, consensus_vars, z_vars, eta_vars, dual_vars):
         """
         Add/update ADMM proximal terms to the objective function.
-        The proximal term is: ρ/2 * ||z^v - z^v_k + z̄_k - η̄_k + u_k||²
-        Combined for all vehicles: ρ/2 * (Σ_v z^v - Σ_v z^v_k + z̄_k*|V| - η̄_k*|V| + u_k*|V|)²
+        The proximal term is: ρ/2 * ||z^v - z^v_k + z̄_k - η̄_k + u_k||² + ε/2 * ||z^v - z^v_k||²
         """
         vehicle_set = self.vehicle_ids
-        num_vehicles_total = len(self.V)
         
         # Create proximal term expression
         proximal_expr = gp.QuadExpr()
         
-        # Add proximal terms for TNC consensus variables (Y and Y_star for queue coupling)
+        # Proximal regularization parameter
+        self.epsilon = 0.1  # Adjust this value to control stabilization strength
+        
+        # Add ADMM consensus proximal terms for Y_star_tot (NEW APPROACH)
+        for q in range(len(self.N)):
+            for r in range(len(self.N)):
+                if q != r:
+                    # Y_star_tot consensus terms (replaces individual timestep Y_star consensus)
+                    y_star_tot_sum = gp.LinExpr()
+                    z_v_k_sum = 0.0
+                    
+                    for v in vehicle_set:
+                        if (v, q, r) in self.vars['Y_star_tot']:
+                            y_star_tot_sum.add(self.vars['Y_star_tot'][v, q, r])
+                            var_key = ('Y_star_tot', v, q, r)
+                            z_v_k_sum += consensus_vars[self.group_id].get(var_key, 0.0)
+                    
+                    # ADMM consensus terms for Y_star_tot
+                    agg_key = ('Y_star_tot', q, r)
+                    z_bar_k = z_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)
+                    eta_k = eta_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)
+                    u_k = dual_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)
+                    
+                    constant_term = -z_v_k_sum + z_bar_k - eta_k + u_k
+                    quad_coeff = self.rho / 2.0
+                    linear_coeff = self.rho * constant_term
+                    
+                    # Add ADMM consensus terms
+                    for v in vehicle_set:
+                        if (v, q, r) in self.vars['Y_star_tot']:
+                            proximal_expr.add(quad_coeff * self.vars['Y_star_tot'][v, q, r] * self.vars['Y_star_tot'][v, q, r])
+                            for v2 in vehicle_set:
+                                if v2 > v and (v2, q, r) in self.vars['Y_star_tot']:
+                                    proximal_expr.add(self.rho * self.vars['Y_star_tot'][v, q, r] * self.vars['Y_star_tot'][v2, q, r])
+                            proximal_expr.add(linear_coeff * self.vars['Y_star_tot'][v, q, r])
+                    
+                    # ADD PROXIMAL REGULARIZATION TERMS for Y_star_tot
+                    for v in vehicle_set:
+                        if (v, q, r) in self.vars['Y_star_tot']:
+                            var_key = ('Y_star_tot', v, q, r)
+                            z_v_k = consensus_vars[self.group_id].get(var_key, 0.0)
+                            
+                            proximal_expr.add((self.epsilon / 2.0) * self.vars['Y_star_tot'][v, q, r] * self.vars['Y_star_tot'][v, q, r])
+                            proximal_expr.add(-self.epsilon * z_v_k * self.vars['Y_star_tot'][v, q, r])
+        
+        # Keep Y consensus terms for individual timesteps (unchanged)
         for q in range(len(self.N)):
             for r in range(len(self.N)):
                 if q != r:
                     for tau in range(self.T + 1):
-                        # Y_star consensus terms (current queue pickups)
-                        y_star_sum = gp.LinExpr()  # Σ_v z^v (current iteration)
-                        z_v_k_sum = 0.0  # Σ_v z^v_k (previous iteration)
-                        
-                        for v in vehicle_set:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                y_star_sum.add(self.vars['Y_star'][v, q, r, tau])
-                                var_key = ('Y_star', v, q, r, tau)
-                                z_v_k_sum += consensus_vars[self.group_id].get(var_key, 0.0)
-                        
-                        # Get aggregated values (these are totals across all vehicles)
-                        agg_key = ('Y_star', q, r, tau)
-                        z_bar_k = z_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)  # Total across all vehicles
-                        eta_k = eta_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)   # Total across all vehicles
-                        u_k = dual_vars['tnc'].get(agg_key, 0.0)*len(vehicle_set)    # Total across all vehicles
-                        
-                        # Proximal term: ρ/2 * (Σ_v z^v - Σ_v z^v_k + z̄_k - η̄_k + u_k)²
-                        constant_term = -z_v_k_sum + z_bar_k - eta_k + u_k
-                        
-                        # Add quadratic term: ρ/2 * (y_star_sum + constant_term)²
-                        # = ρ/2 * y_star_sum² + ρ * constant_term * y_star_sum + ρ/2 * constant_term²
-                        quad_coeff = self.rho / 2.0
-                        linear_coeff = self.rho * constant_term
-                        
-                        # Add to proximal expression
-                        for v in vehicle_set:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                # Quadratic terms: each variable appears in the sum
-                                proximal_expr.add(quad_coeff * self.vars['Y_star'][v, q, r, tau] * self.vars['Y_star'][v, q, r, tau])
-                                # Cross terms: each pair of variables
-                                for v2 in vehicle_set:
-                                    if v2 > v and (v2, q, r, tau) in self.vars['Y_star']:
-                                        proximal_expr.add(self.rho * self.vars['Y_star'][v, q, r, tau] * self.vars['Y_star'][v2, q, r, tau])
-                                # Linear terms
-                                proximal_expr.add(linear_coeff * self.vars['Y_star'][v, q, r, tau])
-                        
-                        # Y consensus terms (future queue pickups) - same pattern
                         y_sum = gp.LinExpr()
                         z_v_k_sum_Y = 0.0
                         
@@ -585,28 +673,34 @@ class VehicleGroupSubproblem:
                                 var_key = ('Y', v, q, r, tau)
                                 z_v_k_sum_Y += consensus_vars[self.group_id].get(var_key, 0.0)
                         
+                        # ADMM consensus terms for Y
                         agg_key_Y = ('Y', q, r, tau)
-                        z_bar_k_Y = z_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set) 
-                        eta_k_Y = eta_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set) 
-                        u_k_Y = dual_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set) 
+                        z_bar_k_Y = z_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set)
+                        eta_k_Y = eta_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set)
+                        u_k_Y = dual_vars['tnc'].get(agg_key_Y, 0.0)*len(vehicle_set)
                         
                         constant_term_Y = -z_v_k_sum_Y + z_bar_k_Y - eta_k_Y + u_k_Y
-                        quad_coeff = self.rho / 2.0
                         linear_coeff_Y = self.rho * constant_term_Y
                         
                         for v in vehicle_set:
                             if (v, q, r, tau) in self.vars['Y']:
+                                # ADMM terms
                                 proximal_expr.add(quad_coeff * self.vars['Y'][v, q, r, tau] * self.vars['Y'][v, q, r, tau])
                                 for v2 in vehicle_set:
                                     if v2 > v and (v2, q, r, tau) in self.vars['Y']:
                                         proximal_expr.add(self.rho * self.vars['Y'][v, q, r, tau] * self.vars['Y'][v2, q, r, tau])
                                 proximal_expr.add(linear_coeff_Y * self.vars['Y'][v, q, r, tau])
+                                
+                                # PROXIMAL REGULARIZATION for Y
+                                var_key = ('Y', v, q, r, tau)
+                                z_v_k = consensus_vars[self.group_id].get(var_key, 0.0)
+                                proximal_expr.add((self.epsilon / 2.0) * self.vars['Y'][v, q, r, tau] * self.vars['Y'][v, q, r, tau])
+                                proximal_expr.add(-self.epsilon * z_v_k * self.vars['Y'][v, q, r, tau])
         
-        # Add proximal terms for charging station consensus variables (similar pattern)
+        # Add proximal terms for charging station consensus variables
         for q in range(len(self.N)):
-            if self.N_q[q] > 0:  # Only if there's charging capacity at this node
+            if self.N_q[q] > 0:
                 for tau in range(self.T + 1):
-                    # Sum across all vehicles in this group for this charging station
                     var_sum = gp.LinExpr()
                     z_v_k_sum = 0.0
                     
@@ -616,11 +710,11 @@ class VehicleGroupSubproblem:
                             var_key = ('gamma_hat_ch_dch', v, q, tau)
                             z_v_k_sum += consensus_vars[self.group_id].get(var_key, 0.0)
                     
-                    # Get aggregated values for this charging station
+                    # ADMM consensus terms
                     agg_key = ('gamma_hat_ch_dch', q, tau)
-                    z_bar_k = z_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set) 
-                    eta_k = eta_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set) 
-                    u_k = dual_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set) 
+                    z_bar_k = z_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set)
+                    eta_k = eta_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set)
+                    u_k = dual_vars['charging_stations'][q].get(agg_key, 0.0)*len(vehicle_set)
                     
                     constant_term = -z_v_k_sum + z_bar_k - eta_k + u_k
                     quad_coeff = self.rho / 2.0
@@ -628,17 +722,24 @@ class VehicleGroupSubproblem:
 
                     for v in vehicle_set:
                         if (v, q, tau) in self.vars['gamma_hat_ch_dch']:
+                            # ADMM terms
                             proximal_expr.add(quad_coeff * self.vars['gamma_hat_ch_dch'][v, q, tau] * self.vars['gamma_hat_ch_dch'][v, q, tau])
                             for v2 in vehicle_set:
                                 if v2 > v and (v2, q, tau) in self.vars['gamma_hat_ch_dch']:
                                     proximal_expr.add(self.rho * self.vars['gamma_hat_ch_dch'][v, q, tau] * self.vars['gamma_hat_ch_dch'][v2, q, tau])
                             proximal_expr.add(linear_coeff * self.vars['gamma_hat_ch_dch'][v, q, tau])
+                            
+                            # PROXIMAL REGULARIZATION for charging
+                            var_key = ('gamma_hat_ch_dch', v, q, tau)
+                            z_v_k = consensus_vars[self.group_id].get(var_key, 0.0)
+                            proximal_expr.add((self.epsilon / 2.0) * self.vars['gamma_hat_ch_dch'][v, q, tau] * self.vars['gamma_hat_ch_dch'][v, q, tau])
+                            proximal_expr.add(-self.epsilon * z_v_k * self.vars['gamma_hat_ch_dch'][v, q, tau])
         
-        # Set the quadratic objective with proximal terms
-        total_obj_expr = self.base_objective + proximal_expr
+        # Set the quadratic objective with all proximal terms
+        total_obj_expr = self.base_objective - proximal_expr
         self.model.setObjective(total_obj_expr, GRB.MAXIMIZE)
         self.model.update()
-        
+    
     def _create_objective_expression(self, w_qr):
         """
         Create the base objective function expression (same as centralized but only for this group's vehicles).
@@ -660,8 +761,6 @@ class VehicleGroupSubproblem:
                 for r in range(len(self.N)):
                     if q != r:
                         for v in vehicle_set:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y'][v, q, r, tau])
             
@@ -742,18 +841,31 @@ class VehicleGroupSubproblem:
         vehicle_set = self.vehicle_ids
         
         if self.model.status == GRB.OPTIMAL or self.model.status == GRB.TIME_LIMIT:
-            # Extract TNC consensus variables (Y and Y_star for queue coupling)
+            # Extract Y_star_tot consensus variables (aggregated over time)
+            for v in vehicle_set:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
+                        if q != r:
+                            if (v, q, r) in self.vars['Y_star_tot']:
+                                key = ('Y_star_tot', v, q, r)
+                                consensus_vars[key] = self.vars['Y_star_tot'][v, q, r].X
+            
+            # Extract Y_star consensus variables (individual timesteps) - ADDED
             for v in vehicle_set:
                 for q in range(len(self.N)):
                     for r in range(len(self.N)):
                         if q != r:
                             for tau in range(self.T + 1):
-                                # Y_star variables
                                 if (v, q, r, tau) in self.vars['Y_star']:
                                     key = ('Y_star', v, q, r, tau)
                                     consensus_vars[key] = self.vars['Y_star'][v, q, r, tau].X
-                                
-                                # Y variables
+            
+            # Extract Y consensus variables (individual timesteps)
+            for v in vehicle_set:
+                for q in range(len(self.N)):
+                    for r in range(len(self.N)):
+                        if q != r:
+                            for tau in range(self.T + 1):
                                 if (v, q, r, tau) in self.vars['Y']:
                                     key = ('Y', v, q, r, tau)
                                     consensus_vars[key] = self.vars['Y'][v, q, r, tau].X
@@ -765,5 +877,10 @@ class VehicleGroupSubproblem:
                         if (v, q, tau) in self.vars["gamma_hat_ch_dch"]:
                             key = ('gamma_hat_ch_dch', v, q, tau)
                             consensus_vars[key] = self.vars['gamma_hat_ch_dch'][v, q, tau].X
-        
+        if self.verbose:
+            print(f"Group {self.group_id} consensus variables (> 0.01):")
+            for key, value in consensus_vars.items():
+                if value > 0.01:
+                    print(f"  {key}: {value:.4f}")
+
         return consensus_vars

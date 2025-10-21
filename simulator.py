@@ -1,4 +1,6 @@
 from centralized_dispatch import CentralizedDispatch
+from decentralized_dispatch_serial import DecentralizedDispatch_Serial
+from decentralized_dispatch_parallel import DecentralizedDispatch_Parallel
 import math
 import numpy as np
 import pandas as pd
@@ -36,7 +38,16 @@ class SAEVSimulator:
                  feasTol: float = 1e-9,        # Feasibility tolerance
                  threads: int = None,          # Number of threads
                  verbose: bool = False,         # Whether to display solver output
-                 seed: int = 123):
+                 seed: int = 123,               # Random seed
+                 is_centralized: bool = True,   # Whether to use centralized or decentralized dispatch
+                 vehicle_groups: List[List[int]] = None, # Vehicle groups for decentralized dispatch
+                 rho: float = 1.0,              # ADMM penalty parameter
+                 max_iterations: int = 100,     # Maximum ADMM iterations
+                 convergence_tol: float = 1e-3, # ADMM convergence tolerance
+                 parallel_groups: bool = True,   # Enable parallel group updates
+                 max_workers: int = None,        # Max parallel workers (default: num_groups)
+                 ):
+
         """
         Initialize the SAEV simulator with network and vehicle parameters.
         """
@@ -72,6 +83,17 @@ class SAEVSimulator:
 
         self.threads = threads
         self.verbose = verbose
+
+        self.parallel_groups = parallel_groups
+        self.max_workers = max_workers
+
+        # Dispatch method parameters
+        self.is_centralized = is_centralized
+        self.vehicle_groups = vehicle_groups if vehicle_groups is not None else [[v] for v in range(len(V))]
+        self.rho = rho
+        self.max_iterations = max_iterations
+        self.convergence_tol = convergence_tol
+        self.seed = seed
         
         # Initialize simulation state variables
         self.current_time = 0
@@ -98,28 +120,59 @@ class SAEVSimulator:
         """
         Create the Maximum Stability Dispatch optimizer.
         """
-        return CentralizedDispatch(
-            N=self.N,
-            V=self.V,
-            N_q=self.N_q,
-            C_qr=self.C_qr,
-            B_qr=self.B_qr,
-            Gamma_ch=self.Gamma_ch,
-            Gamma_dch=self.Gamma_dch,
-            e_min=self.e_min,
-            e_max=self.e_max,
-            T=self.T,
-            timestep=self.timestep,
-            mu_w=self.mu_w,
-            mu_Y=self.mu_Y,
-            mu_ch=self.mu_ch,
-            mu_dch=self.mu_dch,
-            mu_T=self.mu_T,
-            time_limit=self.time_limit,
-            mip_gap=self.mip_gap,
-            threads=self.threads,
-            verbose=self.verbose
-        )
+        if self.is_centralized == True:
+            return CentralizedDispatch(
+                N=self.N,
+                V=self.V,
+                N_q=self.N_q,
+                C_qr=self.C_qr,
+                B_qr=self.B_qr,
+                Gamma_ch=self.Gamma_ch,
+                Gamma_dch=self.Gamma_dch,
+                e_min=self.e_min,
+                e_max=self.e_max,
+                T=self.T,
+                timestep=self.timestep,
+                mu_w=self.mu_w,
+                mu_Y=self.mu_Y,
+                mu_ch=self.mu_ch,
+                mu_dch=self.mu_dch,
+                mu_T=self.mu_T,
+                time_limit=self.time_limit,
+                mip_gap=self.mip_gap,
+                threads=self.threads,
+                verbose=self.verbose
+            )
+        else:
+            return DecentralizedDispatch_Parallel(
+                N=self.N,
+                V=self.V,
+                vehicle_groups=self.vehicle_groups,
+                N_q=self.N_q,
+                C_qr=self.C_qr,
+                B_qr=self.B_qr,
+                Gamma_ch=self.Gamma_ch,
+                Gamma_dch=self.Gamma_dch,
+                e_min=self.e_min,
+                e_max=self.e_max,
+                T=self.T,
+                timestep=self.timestep,
+                mu_w=self.mu_w,
+                mu_Y=self.mu_Y,
+                mu_ch=self.mu_ch,
+                mu_dch=self.mu_dch,
+                mu_T=self.mu_T,
+                rho=self.rho,
+                max_iterations=self.max_iterations,
+                convergence_tol=self.convergence_tol,
+                time_limit=self.time_limit,
+                mip_gap=self.mip_gap,
+                threads=self.threads,
+                verbose=self.verbose,
+                parallel_groups=self.parallel_groups,
+                max_workers=self.max_workers
+            )
+
     
     def initialize_simulation(self, 
                              w_qr: List[List[int]],      # Initial queue lengths
@@ -222,15 +275,10 @@ class SAEVSimulator:
         """
         Update the simulation state based on dispatch decisions and random passenger arrivals.
         
-        Args:
-            y: Empty vehicle movement decisions {(v,q,r): 1 if vehicle v moves empty from q to r}
-            Y: Future passenger pickup decisions {(v,q,r): 1 if vehicle v picks up future passenger from q to r}
-            Y_star: Current queue pickup decisions {(v,q,r): 1 if vehicle v picks up current passenger from q to r}
-            gamma_ch: Charging decisions {(v,q): charging rate for vehicle v at node q}
-            gamma_dch: Discharging decisions {(v,q): discharging rate for vehicle v at node q}
-            
-        Returns:
-            Updated w_qr, x_v, t_v, e_v
+        Hierarchical structure:
+            y: All vehicle movements {(v,q,r): 1 if vehicle v moves from q to r}
+            Y: Passenger service movements {(v,q,r): 1 if vehicle v serves passengers} (Y ⊆ y)
+            Y_star: Current queue passenger service {(v,q,r): 1 if from current queue} (Y_star ⊆ Y)
         """
         # Create deep copies to avoid modifying inputs
         new_w_qr = [row[:] for row in self.w_qr]
@@ -238,16 +286,15 @@ class SAEVSimulator:
         new_t_v = self.t_v.copy()
         new_e_v = self.e_v.copy()
         
-        # Track vehicle movements and charging
+        # Track vehicle movements and charging with new definitions
         movement_stats = {
+            'total_movements': 0,
             'empty_movements': 0,
-            'current_passenger_movements': 0,
-            'future_passenger_movements': 0
+            'passenger_movements': 0,
         }
+        
+        # Track vehicle movements and charging
         charging_vehicles = defaultdict(int)
-        total_charging = 0
-        total_discharging = 0
-
         # Track total queue length
         total_queue_length = sum(sum(row) for row in self.w_qr)
         avg_vehicle_energy = sum(self.e_v) / len(self.e_v)
@@ -262,12 +309,12 @@ class SAEVSimulator:
             # Skip vehicles that are not yet available
             if new_t_v[v] > 0:
                 new_t_v[v] -= 1
-                # Check for disallowed movements
+                # Check for disallowed movements with new variable structure
                 for q in range(len(self.N)):
                     for r in range(len(self.N)):
                         if q != r:
                             if (v, q, r) in y and y[(v, q, r)] > 0:
-                                print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is not available")
+                                print(f"Warning: Vehicle {v} tried to move from {q} to {r} but is not available")
                             if (v, q, r) in Y and Y[(v, q, r)] > 0:
                                 print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is not available")
                             if (v, q, r) in Y_star and Y_star[(v, q, r)] > 0:
@@ -280,81 +327,54 @@ class SAEVSimulator:
             
             current_node = new_x_v[v]
             
-            # Process vehicle movements (empty, with current passengers, or with future passengers)
+            # Process vehicle movements using new hierarchical structure
             vehicle_moved = False
-            movement_type = None
             
-            # Check empty movement
+            # Check all movement decisions (y variables)
             for q in range(len(self.N)):
                 for r in range(len(self.N)):
                     if q != r and (v, q, r) in y and y[(v, q, r)] == 1:
                         if q != current_node:
-                            print(f"Warning: Vehicle {v} tried to move empty from {q} to {r} but is actually at {current_node}")
+                            print(f"Warning: Vehicle {v} tried to move from {q} to {r} but is actually at {current_node}")
                             continue
                         
-                        # Execute empty movement
+                        # Determine movement type based on Y and Y_star
+                        has_passenger = (v, q, r) in Y and Y[(v, q, r)] == 1
+                        is_current_passenger = (v, q, r) in Y_star and Y_star[(v, q, r)] == 1
+                        
+                        if has_passenger:
+                            if is_current_passenger:
+                                # Current passenger movement
+                                if new_w_qr[q][r] <= 0:
+                                    print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but queue is empty")
+                                    continue
+                                
+                                # Execute current passenger pickup and movement
+                                new_w_qr[q][r] -= 1
+                                movement_type = "current_passenger"
+                                movement_stats['passenger_movements'] += 1
+                        else:
+                            # Empty movement (y=1 but Y=0)
+                            movement_type = "empty"
+                            movement_stats['empty_movements'] += 1
+                        
+                        # Execute the movement
                         new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
                         new_x_v[v] = r
                         energy_consumed = self.B_qr[q][r]
                         new_e_v[v] -= energy_consumed
                         
                         vehicle_moved = True
-                        movement_type = "empty"
-                        movement_stats['empty_movements'] += 1
+                        movement_stats['total_movements'] += 1
+                        
+                        # Check energy constraints after movement
+                        if new_e_v[v] < self.e_min:
+                            print(f"Warning: Vehicle {v} energy fell below minimum after {movement_type} movement ({new_e_v[v]} < {self.e_min})")
+                            new_e_v[v] = self.e_min
+                        
                         break
                 if vehicle_moved:
                     break
-            
-            # Check current passenger pickup movement
-            if not vehicle_moved:
-                for q in range(len(self.N)):
-                    for r in range(len(self.N)):
-                        if q != r and (v, q, r) in Y_star and Y_star[(v, q, r)] == 1:
-                            if q != current_node:
-                                print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but is actually at {current_node}")
-                                continue
-                            
-                            # Check if there are passengers to pick up
-                            if new_w_qr[q][r] <= 0:
-                                print(f"Warning: Vehicle {v} tried to pick up current passenger from {q} to {r} but queue is empty")
-                                continue
-                            
-                            # Execute passenger pickup and movement
-                            new_w_qr[q][r] -= 1
-                            new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
-                            new_x_v[v] = r
-                            energy_consumed = self.B_qr[q][r]
-                            new_e_v[v] -= energy_consumed
-                            
-                            vehicle_moved = True
-                            movement_type = "current_passenger"
-                            movement_stats['current_passenger_movements'] += 1
-                            break
-                    if vehicle_moved:
-                        break
-            
-            # Check future passenger pickup movement
-            if not vehicle_moved:
-                for q in range(len(self.N)):
-                    for r in range(len(self.N)):
-                        if q != r and (v, q, r) in Y and Y[(v, q, r)] == 1:
-                            if q != current_node:
-                                print(f"Warning: Vehicle {v} tried to pick up future passenger from {q} to {r} but is not actually at {current_node}")
-                                continue
-                            
-                            # For future passengers, we assume they arrive and are immediately picked up
-                            # This is a simplification - in reality, timing would need to be coordinated
-                            new_t_v[v] = math.ceil(self.C_qr[q][r]/self.timestep) - 1
-                            new_x_v[v] = r
-                            energy_consumed = self.B_qr[q][r]
-                            new_e_v[v] -= energy_consumed
-                            
-                            vehicle_moved = True
-                            movement_type = "future_passenger"
-                            movement_stats['future_passenger_movements'] += 1
-                            break
-                    if vehicle_moved:
-                        break
             
             # Check energy constraints after movement
             if vehicle_moved and new_e_v[v] < self.e_min:
@@ -366,7 +386,7 @@ class SAEVSimulator:
                 for q in range(len(self.N)):
                     if (v, q) in gamma_ch and gamma_ch[(v, q)] > 0:
                         if q != current_node:
-                            print(f"Warning: Vehicle {v} tried to charge at {q} but is actually at {current_node}")
+                            print(f"Warning: Vehicle {v} tried to charge at {q} but is not actually at {current_node}")
                             continue
                         
                         # Check charging station capacity
@@ -389,7 +409,7 @@ class SAEVSimulator:
                 for q in range(len(self.N)):
                     if (v, q) in gamma_dch and gamma_dch[(v, q)] > 0:
                         if q != current_node:
-                            print(f"Warning: Vehicle {v} tried to discharge at {q} but is actually at {current_node}")
+                            print(f"Warning: Vehicle {v} tried to discharge at {q} but is not actually at {current_node}")
                             continue
                         
                         # Check discharging station capacity
@@ -415,12 +435,12 @@ class SAEVSimulator:
                     new_arrivals = np.random.poisson(self.d_qr[q][r]*self.timestep)
                     new_w_qr[q][r] += new_arrivals
         
-        # Print movement statistics
+        # Print movement statistics with new categories
         print("\nMovement Statistics:")
         print(f"Available Vehicles: {sum(1 for t in self.t_v if t == 0)}")
+        print(f"Total Movements: {movement_stats['total_movements']}")
         print(f"Empty Movements: {movement_stats['empty_movements']}")
-        print(f"Current Passenger Movements: {movement_stats['current_passenger_movements']}")
-        print(f"Future Passenger Movements: {movement_stats['future_passenger_movements']}")
+        print(f"Passenger Movements: {movement_stats['passenger_movements']}")
         print(f"Total Charging Vehicles: {sum(1 for v in gamma_ch.values() if v > 0)}")
         print(f"Total Discharging Vehicles: {sum(1 for v in gamma_dch.values() if v > 0)}")
         
@@ -446,6 +466,7 @@ class SAEVSimulator:
     def get_summary_statistics(self):
         """
         Calculate summary statistics from the simulation history.
+        Updated for new variable definitions.
         """
         if not self.history['time']:
             return "No simulation history available."
@@ -464,12 +485,11 @@ class SAEVSimulator:
         discharging_energy = 0.0
         cum_passengers = 0
         
+        total_movements = 0
         total_passengers_served = 0
-        total_future_passengers_served = 0
-        total_current_passengers_served = 0
+        total_empty_movements = 0
         total_charging_events = 0
         total_discharging_events = 0
-        total_empty_movements = 0
         
         for t in range(1, len(self.history['time'])):
             cumulative_stats['time_steps'].append(t)
@@ -481,8 +501,13 @@ class SAEVSimulator:
             # Calculate cumulative passengers served
             if t > 0 and self.history['decisions'][t]:
                 decisions = self.history['decisions'][t]
-                passengers = (len(decisions['Y']) + len(decisions['Y_star']))
-                cum_passengers += passengers
+                
+                # Count movements and passengers using new hierarchical structure
+                movements_this_step = len(decisions['y'])  # Total movements
+                passengers_this_step = len(decisions['Y'])  # Total passengers served
+                empty_movements_this_step = movements_this_step - passengers_this_step
+                
+                cum_passengers += passengers_this_step
                 
                 # Calculate energy changes from all sources
                 charging_energy += sum(
@@ -507,13 +532,11 @@ class SAEVSimulator:
             # Update total statistics 
             decisions = self.history['decisions'][t]
             if decisions:
-                total_empty_movements += len(decisions['y'])
-                total_future_passengers_served += len(decisions['Y'])
-                total_current_passengers_served += len(decisions['Y_star'])
+                total_movements += movements_this_step
+                total_passengers_served += passengers_this_step
+                total_empty_movements += empty_movements_this_step
                 total_charging_events += len(decisions['gamma_ch'])
                 total_discharging_events += len(decisions['gamma_dch'])
-        
-        total_passengers_served = total_future_passengers_served + total_current_passengers_served
         
         # Calculate average queue lengths over time
         avg_queue_lengths = []
@@ -530,13 +553,14 @@ class SAEVSimulator:
         
         return {
             'total_time_steps': len(self.history['time']) - 1,
+            'total_movements': total_movements,
             'total_passengers_served': total_passengers_served,
-            'total_current_passengers_served': total_current_passengers_served,
-            'total_future_passengers_served': total_future_passengers_served,
             'total_charging_events': total_charging_events,
             'total_discharging_events': total_discharging_events,
             'total_empty_movements': total_empty_movements,
             'avg_passengers_per_step': total_passengers_served / (len(self.history['time']) - 1) if len(self.history['time']) > 1 else 0,
+            'avg_movements_per_step': total_movements / (len(self.history['time']) - 1) if len(self.history['time']) > 1 else 0,
+            'passenger_service_rate': total_passengers_served / total_movements if total_movements > 0 else 0,
             'avg_queue_lengths': avg_queue_lengths,
             'avg_energy_levels': avg_energy_levels,
             'cumulative_stats': cumulative_stats

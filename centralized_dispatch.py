@@ -259,9 +259,26 @@ class CentralizedDispatch:
             'charger_capacity': {},   # Constraint (NQ)
             'charging_binary': {},    # Constraint (chargedecision)
             'discharging_binary': {}, # Constraint (dischargedecision)
+            'Y_star_inequality': {}, # Constraint (Y_star_inequality)
+            'Y_inequality': {},       # Constraint (Y_inequality)
             'energy_bounds': {}       # Constraint (ebounds)
         }
         
+        # Y_star total definition constraints - link Y_star_tot to sum of Y_star over time
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
+                    if q != r:
+                        for tau in range(self.T + 1):
+                            self.constraints['Y_star_inequality'][v, q, r, tau] = self.model.addConstr(
+                                self.vars['Y_star'][v, q, r, tau] <= self.vars['Y'][v, q, r, tau],
+                                name=f"Y_star_inequality_{v}_{q}_{r}_{tau}"
+                            )
+                            self.constraints['Y_inequality'][v, q, r, tau] = self.model.addConstr(
+                                self.vars['Y'][v, q, r, tau] <= self.vars['y'][v, q, r, tau],
+                                name=f"Y_inequality_{v}_{q}_{r}_{tau}"
+                            )
+
         # Vehicle flow conservation constraints (ConstM1) - Updated formulation
         for v in range(len(self.V)):
             for q in range(len(self.N)):
@@ -271,10 +288,6 @@ class CentralizedDispatch:
                     for s in range(len(self.N)):
                         if s != q and tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep) >= 0:
                             # Add all types of arrivals: Y_star, Y, and y
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y_star']:
-                                inflow_expr.add(self.vars['Y_star'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
-                            if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['Y']:
-                                inflow_expr.add(self.vars['Y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
                             if (v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)) in self.vars['y']:
                                 inflow_expr.add(self.vars['y'][v, s, q, tau + 1 - math.ceil(self.C_qr[s][q]/self.timestep)])
                     
@@ -283,10 +296,6 @@ class CentralizedDispatch:
                     for r in range(len(self.N)):
                         if r != q:
                             # Add all types of departures: Y_star, Y, and y
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                outflow_expr.add(self.vars['Y_star'][v, q, r, tau])
-                            if (v, q, r, tau) in self.vars['Y']:
-                                outflow_expr.add(self.vars['Y'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['y']:
                                 outflow_expr.add(self.vars['y'][v, q, r, tau])
                     
@@ -305,10 +314,6 @@ class CentralizedDispatch:
                     for r in range(len(self.N)):
                         if q != r:
                             energy_consumption = 0
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                energy_consumption += self.vars['Y_star'][v, q, r, tau] * self.B_qr[q][r]
-                            if (v, q, r, tau) in self.vars['Y']:
-                                energy_consumption += self.vars['Y'][v, q, r, tau] * self.B_qr[q][r]
                             if (v, q, r, tau) in self.vars['y']:
                                 energy_consumption += self.vars['y'][v, q, r, tau] * self.B_qr[q][r]
                             energy_expr.add(-energy_consumption)
@@ -332,10 +337,6 @@ class CentralizedDispatch:
                     # Add all outgoing actions
                     for r in range(len(self.N)):
                         if r != q:
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                action_expr.add(self.vars['Y_star'][v, q, r, tau])
-                            if (v, q, r, tau) in self.vars['Y']:
-                                action_expr.add(self.vars['Y'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['y']:
                                 action_expr.add(self.vars['y'][v, q, r, tau])
                     
@@ -355,8 +356,6 @@ class CentralizedDispatch:
                     for tau in range(self.T + 1):
                         pickup_expr = gp.LinExpr()
                         for v in range(len(self.V)):
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
@@ -422,30 +421,6 @@ class CentralizedDispatch:
         
         # Solve the model
         self.model.optimize()
-        
-        if self.model.status != GRB.OPTIMAL:
-            print("Model is infeasible. Computing IIS...")
-        
-            # Compute the Irreducible Inconsistent Subsystem
-            self.model.computeIIS()
-            
-            # Write IIS to file for detailed analysis
-            self.model.write("infeasible_model.ilp")
-            print("IIS written to infeasible_model.ilp")
-            
-            # Print conflicting constraints
-            print("\nConflicting constraints:")
-            for constr in self.model.getConstrs():
-                if constr.IISConstr:
-                    print(f"  - {constr.ConstrName}")
-            
-            # Print conflicting variable bounds
-            print("\nConflicting variable bounds:")
-            for var in self.model.getVars():
-                if var.IISLB:
-                    print(f"  - {var.VarName} lower bound >= {var.LB}")
-                if var.IISUB:
-                    print(f"  - {var.VarName} upper bound <= {var.UB}")
             
         # Extract and return the results
         return self._extract_results()
@@ -491,17 +466,7 @@ class CentralizedDispatch:
                                         self.vars['y'][v, q, r, tau] == 0,
                                         name=f"no_movement_y_{v}_{q}_{r}_{tau}"
                                     )
-                                if (v, q, r, tau) in self.vars['Y']:
-                                    self.constraints['vehicle_availability'][v, q, r, tau, 'Y'] = self.model.addConstr(
-                                        self.vars['Y'][v, q, r, tau] == 0,
-                                        name=f"no_movement_Y_{v}_{q}_{r}_{tau}"
-                                    )
-                                if (v, q, r, tau) in self.vars['Y_star']:
-                                    self.constraints['vehicle_availability'][v, q, r, tau, 'Y_star'] = self.model.addConstr(
-                                        self.vars['Y_star'][v, q, r, tau] == 0,
-                                        name=f"no_movement_Y_star_{v}_{q}_{r}_{tau}"
-                                    )
-                        
+                                
                         # No charging or discharging at any node
                         self.constraints['vehicle_availability'][v, q, tau, 'ch'] = self.model.addConstr(
                             self.vars['gamma_hat_ch'][v, q, tau] == 0,
@@ -536,8 +501,6 @@ class CentralizedDispatch:
                     for tau in range(self.T):  # tau from 0 to T-1
                         pickup_expr = gp.LinExpr()
                         for v in range(len(self.V)):
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                pickup_expr.add(self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 pickup_expr.add(self.vars['Y'][v, q, r, tau])
                         
@@ -596,8 +559,6 @@ class CentralizedDispatch:
                 for r in range(len(self.N)):
                     if q != r:
                         for v in range(len(self.V)):
-                            if (v, q, r, tau) in self.vars['Y_star']:
-                                obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y_star'][v, q, r, tau])
                             if (v, q, r, tau) in self.vars['Y']:
                                 obj_expr.add(self.mu_Y/(tau+1) * self.vars['Y'][v, q, r, tau])
             
