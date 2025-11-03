@@ -67,8 +67,12 @@ def get_network():
     nodes = sorted(G.nodes)
 
     #N_q = np.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-    N_q = np.array([100]*len(nodes))  # Each node has 100 chargers
-    
+    #N_q = np.array([50]*len(nodes))  # Each node has 50 chargers
+    N_q = np.zeros(len(nodes), dtype=int)
+    chosen_indices = np.random.choice(len(nodes), size=4, replace=False)
+    for idx in chosen_indices:
+        N_q[idx] = 50
+
     C_qr = np.array(compute_travel_time_matrix(G, nodes))
     B_qr = C_qr * 0.0029167 #kWh/second
 
@@ -77,7 +81,7 @@ def get_network():
     total_demand = d_qr.sum()
     #scaling_factor = 10115 / total_demand #match hourly demand of kang and levin
     #scaling_factor = 5000 / total_demand #
-    scaling_factor = 500 / total_demand #50
+    scaling_factor = 250 / total_demand #50
     d_qr = d_qr * scaling_factor / 3600  # 3600 seconds in an hour
 
     
