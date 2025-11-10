@@ -1,5 +1,5 @@
 import math
-from simulator_parallel import SAEVSimulator
+from simulator import SAEVSimulator
 from read_network import get_network
 from time_plots import plot_time_series
 import numpy as np
@@ -14,10 +14,10 @@ if __name__ == "__main__":
     seed = 827
     np.random.seed(seed)
 
-    T = 30 # Time horizon (Time-steps) (50)
-    timestep = 60 # Length of each time step in seconds
+    T = 6 # Time horizon (Time-steps) (50)
+    timestep = 300 # Length of each time step in seconds
 
-    num_vehicles = 80 # Number of vehicles
+    num_vehicles = 10 # Number of vehicles
 
     Gamma_ch = 50/3600*timestep # Charging rate (kw/3600 seconds*timestep)
     Gamma_dch = 50/3600*timestep # Discharging rate (kw/3600 seconds*timestep)
@@ -53,12 +53,12 @@ if __name__ == "__main__":
         mu_ch=mu_ch,
         mu_dch=mu_dch,
         mu_T=mu_T,
-        time_limit=120,
+        time_limit=500,
         mip_gap=10e-4,
         NumFocus = 3,
         intTol = 1e-4,
         feasTol = 1e-4, 
-        threads = 20,
+        threads = 1,
         verbose = False,
         seed = seed,
         is_centralized = False,          # Centralized or decentralized dispatch
@@ -67,11 +67,11 @@ if __name__ == "__main__":
         max_iterations = 5,            # Maximum ADMM iterations
         convergence_tol = 1e-3,          # ADMM convergence tolerance
         parallel_groups = True,            # Enable parallel group updates
-        max_workers = 23                   # Max parallel workers (default: num_groups)
+        max_workers = 1                   # Max parallel workers (default: num_groups)
     )
 
     # Create initial state by multiplying demand by 100
-    w_qr = [[math.ceil(val * 10000) for val in row] for row in d_qr]
+    w_qr = [[math.floor(val * 10000) for val in row] for row in d_qr]
 
     x_v = np.random.choice(range(len(nodes)), size=len(vehicles)).tolist()  # Random initial node indices
     t_v = [0] * len(vehicles)  # All vehicles start available
@@ -83,7 +83,7 @@ if __name__ == "__main__":
     # Run the simulation for 10 time steps
 
     start_time = time.time()
-    history = simulator.simulate(600)
+    history = simulator.simulate(3)
     end_time = time.time()
     computation_time = end_time - start_time
     simulator.close()

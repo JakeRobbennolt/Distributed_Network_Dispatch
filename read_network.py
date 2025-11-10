@@ -67,8 +67,12 @@ def get_network():
     nodes = sorted(G.nodes)
 
     #N_q = np.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-    N_q = np.array([100]*len(nodes))  # Each node has 100 chargers
-    
+    #N_q = np.array([100]*len(nodes))  # Each node has 100 chargers
+    N_q = np.zeros(len(nodes), dtype=int)
+    chosen_indices = np.random.choice(len(nodes), size=4, replace=False)
+    for idx in chosen_indices:
+        N_q[idx] = 50
+
     C_qr = np.array(compute_travel_time_matrix(G, nodes))
     B_qr = C_qr * 0.0029167 #kWh/second
 

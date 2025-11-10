@@ -15,6 +15,7 @@ class TimeExpandedVehicleGraph:
     def __init__(self, 
                  vehicle_id: int,
                  N: List[int],           # Nodes
+                 N_q: List[int],         # Number of chargers at each node
                  C_qr: List[List[int]],  # Travel times
                  B_qr: List[List[float]], # Energy consumption
                  Gamma_ch: float,        # Charging rate
@@ -26,6 +27,7 @@ class TimeExpandedVehicleGraph:
         
         self.vehicle_id = vehicle_id
         self.N = N
+        self.N_q = N_q
         self.C_qr = C_qr
         self.B_qr = B_qr
         self.Gamma_ch = Gamma_ch
@@ -65,7 +67,7 @@ class TimeExpandedVehicleGraph:
             'future_rewards': None
         }
     
-    def _build_reachable_graph(self, start_location: int, start_time: int, start_energy: float):
+    def _build_reachable_graph(self, start_location: int, start_time: int, start_energy: float, w_qr: List[List[int]], d_qr: List[List[float]]):
         """
         Build graph of reachable states starting from the given initial state.
         This only needs to be called once - the graph structure doesn't change during ADMM.
@@ -131,15 +133,16 @@ class TimeExpandedVehicleGraph:
                         possible_transitions.append((next_state, 0.0, 'travel_empty', action_data_empty))
                         
                         # 2. Travel with current queue passengers (Y_star variables)
-                        action_data_current = {
-                            'type': 'travel_current',
-                            'origin': q,
-                            'dest': r,
-                            'departure_time': t,
-                            'travel_time': travel_time,
-                            'energy_consumption': energy_consumption
-                        }
-                        possible_transitions.append((next_state, 0.0, 'travel_current', action_data_current))
+                        if w_qr[q][r] > 0:
+                            action_data_current = {
+                                'type': 'travel_current',
+                                'origin': q,
+                                'dest': r,
+                                'departure_time': t,
+                                'travel_time': travel_time,
+                                'energy_consumption': energy_consumption
+                            }
+                            possible_transitions.append((next_state, 0.0, 'travel_current', action_data_current))
                         
                         # 3. Travel with future passengers (Y variables)
                         action_data_future = {
@@ -153,7 +156,7 @@ class TimeExpandedVehicleGraph:
                         possible_transitions.append((next_state, 0.0, 'travel_future', action_data_future))
             
             # Charging: charge at maximum rate unless it would exceed e_max
-            if e < self.e_max:
+            if e < self.e_max and self.N_q[q] > 0:
                 optimal_charge = min(self.Gamma_ch, self.e_max - e)
                 new_energy = e + optimal_charge
                 next_state = (q, t + 1, new_energy) if t + 1 <= self.T else self.terminal_state
@@ -167,7 +170,7 @@ class TimeExpandedVehicleGraph:
                 possible_transitions.append((next_state, 0.0, 'charge', action_data))
             
             # Discharging: discharge at maximum rate unless it would go below e_min
-            if e > self.e_min:
+            if e > self.e_min and self.N_q[q] > 0:
                 optimal_discharge = min(self.Gamma_dch, e - self.e_min)
                 new_energy = e - optimal_discharge
                 next_state = (q, t + 1, new_energy) if t + 1 <= self.T else self.terminal_state
@@ -551,6 +554,7 @@ class VehicleGroupSubproblem:
             self.vehicle_graphs[vehicle_id] = TimeExpandedVehicleGraph(
                 vehicle_id=vehicle_id,
                 N=N,
+                N_q=N_q,
                 C_qr=C_qr,
                 B_qr=B_qr,
                 Gamma_ch=Gamma_ch,
@@ -605,7 +609,7 @@ class VehicleGroupSubproblem:
             # print(f"Building graph for vehicle {vehicle_id} starting at loc {start_location}, time {start_time}, energy {start_energy}")
             # Build the reachable graph starting from when vehicle becomes available
             self.vehicle_graphs[vehicle_id]._build_reachable_graph(
-                start_location, start_time, start_energy
+                start_location, start_time, start_energy, self.w_qr, self.d_qr
             )
     
     def update_and_solve_vehicles(self, consensus_vars, z_vars, eta_vars, dual_vars, iteration):
