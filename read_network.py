@@ -61,13 +61,13 @@ def load_tntp_demand(trips_file_path):
 
 
 
-def get_network():
+def get_network(demand_scale):
     link_file = "networks/SiouxFalls/SiouxFalls_net.tntp"
     G = load_tntp_links_to_graph(link_file)
     nodes = sorted(G.nodes)
 
     #N_q = np.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-    #N_q = np.array([100]*len(nodes))  # Each node has 100 chargers
+    #N_q = np.array([50]*len(nodes))  # Each node has 50 chargers
     N_q = np.zeros(len(nodes), dtype=int)
     chosen_indices = np.random.choice(len(nodes), size=4, replace=False)
     for idx in chosen_indices:
@@ -81,7 +81,7 @@ def get_network():
     total_demand = d_qr.sum()
     #scaling_factor = 10115 / total_demand #match hourly demand of kang and levin
     #scaling_factor = 5000 / total_demand #
-    scaling_factor = 500 / total_demand #50
+    scaling_factor = demand_scale / total_demand #50
     d_qr = d_qr * scaling_factor / 3600  # 3600 seconds in an hour
 
     

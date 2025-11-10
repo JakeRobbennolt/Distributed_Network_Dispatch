@@ -19,20 +19,19 @@ _worker_subproblems = {}
 def _dedicated_worker_loop(worker_id, task_queue, result_queue):
     """
     Dedicated worker process that processes tasks from its queue.
-    Runs continuously until receiving a sentinel value.
-    Subproblems are initialized/updated per-timestep when INIT_MODEL task is received.
+    OPTIMIZED: Minimize data transfers, cache cost arrays.
     """
     local_subproblems = {}
     
+    # Cache full consensus state per group (persistent across iterations)
+    group_consensus_state = {}
+    
     print(f"Worker {worker_id} (PID {os.getpid()}) started and waiting for tasks")
     
-    # Main processing loop
     while True:
         try:
-            # Get task from queue (blocking)
             task = task_queue.get()
             
-            # Check for sentinel (shutdown signal)
             if task is None:
                 print(f"Worker {worker_id} shutting down")
                 break
@@ -85,43 +84,64 @@ def _dedicated_worker_loop(worker_id, task_queue, result_queue):
                     )
                     
                     local_subproblems[group_id] = subproblem
+                    # Initialize consensus state cache
+                    group_consensus_state[group_id] = {}
                 
                 result_queue.put(('INIT_COMPLETE', worker_id, None))
             
-            elif task_type == 'SOLVE':
-                # Solve subproblem for ADMM iteration
-                _, group_id, consensus_vars, z_vars, eta_vars, dual_vars, iteration = task
+            elif task_type == 'UPDATE_RHO':
+                # Update rho in all local subproblems
+                _, new_rho = task
+                for group_id in local_subproblems:
+                    local_subproblems[group_id].rho = new_rho
                 
-                # Verify this group belongs to this worker
+                result_queue.put(('RHO_UPDATE_COMPLETE', worker_id, None))
+            
+            elif task_type == 'SOLVE':
+                # Get task parameters
+                _, group_id, consensus_update, z_vars, eta_vars, dual_vars, iteration = task
+                
                 if group_id not in local_subproblems:
                     result_queue.put(('SOLVE_RESULT', group_id, None, f"Group {group_id} not assigned to worker {worker_id}"))
                     continue
                 
+                # FIXED: Properly maintain full consensus state
+                if iteration == 0:
+                    # First iteration: full consensus provided
+                    group_consensus_state[group_id] = consensus_update.copy()
+                else:
+                    # Subsequent iterations: merge update into cached state
+                    group_consensus_state[group_id].update(consensus_update)
+                
+                # Use the full consensus state for solving
+                full_consensus = group_consensus_state[group_id]
+                
                 # Solve the subproblem
                 subproblem = local_subproblems[group_id]
                 subproblem.update_and_solve_vehicles(
-                    consensus_vars=consensus_vars,
+                    consensus_vars=full_consensus,
                     z_vars=z_vars,
                     eta_vars=eta_vars,
                     dual_vars=dual_vars,
                     iteration=iteration
                 )
                 
-                # Get consensus variables
+                # Get updated consensus variables
                 group_consensus = subproblem.get_consensus_variables()
                 
-                # Send result back
+                # Store updated state in cache for next iteration
+                group_consensus_state[group_id] = group_consensus.copy()
+                
+                # Send back full consensus (not sparse) to ensure main process has complete state
                 result_queue.put(('SOLVE_RESULT', group_id, group_consensus, None))
             
             elif task_type == 'EXTRACT_SOLUTION':
-                # NEW: Extract full solution from worker subproblem
                 _, group_id = task
                 
                 if group_id not in local_subproblems:
                     result_queue.put(('SOLUTION_RESULT', group_id, None, f"Group {group_id} not in worker {worker_id}"))
                     continue
                 
-                # Extract solution from the worker's subproblem
                 subproblem = local_subproblems[group_id]
                 solution = subproblem._extract_solution()
                 
@@ -208,6 +228,7 @@ class DecentralizedDispatch_Parallel:
         
         # ADMM parameters
         self.rho = rho
+        self.base_rho = rho
         self.max_iterations = max_iterations
         self.convergence_tol = convergence_tol
         
@@ -428,6 +449,7 @@ class DecentralizedDispatch_Parallel:
                      e_v: List[float]):          # Current energy levels
         """
         Solve the decentralized optimization problem using ADMM.
+        OPTIMIZED: Batch worker communication, reduce data transfers.
         
         Args:
             w_qr: Current queue lengths for each origin-destination pair
@@ -448,9 +470,10 @@ class DecentralizedDispatch_Parallel:
         self.t_v = t_v
         self.e_v = e_v
         
-        # PARALLEL: Use persistent workers if available
+        self.rho = self.base_rho
+        self._update_rho_in_subproblems()
+
         if self.parallel_groups and len(self.vehicle_groups) > 1:
-            # If no workers exist, create them (shouldn't happen if passed from simulator)
             if not self._workers:
                 print("WARNING: Creating workers in solve_problem (should be passed from simulator)")
                 self._create_workers()
@@ -458,7 +481,7 @@ class DecentralizedDispatch_Parallel:
             print("Using persistent worker processes...")
             start_time = time.time()
             
-            # Prepare subproblem parameters for this timestep
+            # Prepare subproblem parameters (OPTIMIZED: reuse numpy arrays)
             all_subproblem_params = {}
             for group_id in range(len(self.vehicle_groups)):
                 subproblem = self.vehicle_subproblems[group_id]
@@ -496,7 +519,7 @@ class DecentralizedDispatch_Parallel:
                     'e_v': e_v
                 }
             
-            # Determine worker assignments
+            # Worker assignments
             num_groups = len(self.vehicle_groups)
             num_workers = len(self._workers)
             
@@ -505,18 +528,17 @@ class DecentralizedDispatch_Parallel:
                 worker_id = group_id % num_workers
                 worker_assignments[worker_id].append(group_id)
             
-            # Update group_to_worker mapping for this timestep
             self._group_to_worker = {}
             for worker_id, assigned_groups in enumerate(worker_assignments):
                 for group_id in assigned_groups:
                     self._group_to_worker[group_id] = worker_id
             
-            # Send INIT_MODEL tasks to all workers
+            # Send INIT_MODEL tasks
             for worker_id in range(num_workers):
                 task = ('INIT_MODEL', worker_assignments[worker_id], all_subproblem_params)
                 self._task_queues[worker_id].put(task)
             
-            # Wait for all workers to complete initialization
+            # Wait for initialization
             for _ in range(num_workers):
                 msg_type, worker_id, error = self._result_queue.get()
                 if msg_type != 'INIT_COMPLETE':
@@ -529,20 +551,26 @@ class DecentralizedDispatch_Parallel:
             # Update TNC queue constraints ONCE
             self.tnc.update_queue_constraints(w_qr, d_qr)
 
-            # ADMM main loop with persistent workers
+            # ADMM main loop with optimizations
             for iteration in range(self.max_iterations):
                 print(f"ADMM Iteration {iteration + 1}/{self.max_iterations}")
+                iter_start = time.time()
                 
-                # Step 1: Update vehicle subproblems with persistent workers
-                self._update_vehicle_subproblems_dedicated(iteration)
+                # OPTIMIZED: Update vehicle subproblems with batched communication
+                self._update_vehicle_subproblems_dedicated_optimized(iteration)
+                vehicle_time = time.time() - iter_start
                 
-                # Step 2: Update TNC and charging station operators
+                coord_start = time.time()
+                # Update coordinators
                 self._update_tnc_coordinator()
                 self._update_charging_station_operators()
                 
-                # Step 3: Update dual variables
+                # Update dual variables
                 self._update_tnc_dual_variables()        
                 self._update_charging_station_dual_variables()
+                coord_time = time.time() - coord_start
+                
+                print(f"  Vehicle updates: {vehicle_time:.3f}s | Coordinators: {coord_time:.3f}s")
 
                 # Check convergence
                 if self._check_convergence(iteration):
@@ -551,36 +579,25 @@ class DecentralizedDispatch_Parallel:
             else:
                 print(f"ADMM reached maximum iterations ({self.max_iterations})")
             
-            # DON'T shutdown workers - they're persistent
-            
-            # Store flag that we used parallel execution for result extraction
             self._used_parallel = True
         
         else:
-            # Sequential update (original code)
+            # Sequential update
             for group_id in range(len(self.vehicle_groups)):
                 print(f"Updating model data for vehicle group {group_id}...")
                 self.vehicle_subproblems[group_id].update_model_data(w_qr, d_qr, x_v, t_v, e_v)
 
-            # Update TNC queue constraints ONCE before ADMM iterations
             self.tnc.update_queue_constraints(w_qr, d_qr)
 
-            # ADMM main loop
             for iteration in range(self.max_iterations):
                 print(f"ADMM Iteration {iteration + 1}/{self.max_iterations}")
                 
-                # Step 1: Update vehicle subproblems (z-update) - only proximal terms change
                 self._update_vehicle_subproblems(iteration)
-                
-                # Step 2: Update TNC and charging station operators (eta-update)
                 self._update_tnc_coordinator()
                 self._update_charging_station_operators()
-                
-                # Step 3: Update dual variables (u-update)
                 self._update_tnc_dual_variables()        
                 self._update_charging_station_dual_variables()
 
-                # Check convergence
                 if self._check_convergence(iteration):
                     print(f"ADMM converged after {iteration + 1} iterations")
                     break
@@ -615,30 +632,63 @@ class DecentralizedDispatch_Parallel:
         
         time.sleep(0.5)  # Wait for workers to be ready
     
-    def _update_vehicle_subproblems_dedicated(self, iteration):
+    def _update_vehicle_subproblems_dedicated_optimized(self, iteration):
         """
-        Update all vehicle group subproblems using dedicated workers with queues.
+        OPTIMIZED: Update vehicle subproblems with minimal data transfers.
+        - Only send changed consensus variables to reduce serialization overhead
+        - Workers maintain full state internally
+        - Returns always include full consensus for main process
         """
         num_groups = len(self.vehicle_groups)
         
-        # Submit SOLVE tasks to appropriate worker queues
+        # OPTIMIZATION: Pre-compute which consensus variables changed (send delta to workers)
+        if iteration > 0 and hasattr(self, '_prev_consensus'):
+            # Only send deltas for changed variables to reduce transfer size
+            consensus_deltas = {}
+            for group_id in range(num_groups):
+                delta = {}
+                for key, value in self.consensus_vars[group_id].items():
+                    prev_val = self._prev_consensus.get(group_id, {}).get(key, 0.0)
+                    if abs(value - prev_val) > 1e-9:
+                        delta[key] = value
+                
+                # If no changes, send empty dict (worker will use cached state)
+                consensus_deltas[group_id] = delta
+                
+                if self.verbose and iteration <= 2:
+                    print(f"  Group {group_id}: Sending {len(delta)}/{len(self.consensus_vars[group_id])} changed vars")
+        else:
+            # First iteration: send full consensus
+            consensus_deltas = {gid: self.consensus_vars[gid].copy() for gid in range(num_groups)}
+        
+        # Store current consensus for next iteration's delta computation
+        self._prev_consensus = copy.deepcopy(self.consensus_vars)
+        
+        # OPTIMIZATION: Batch submit all tasks first, then collect
         for group_id in range(num_groups):
             worker_id = self._group_to_worker[group_id]
-            task = ('SOLVE', group_id, self.consensus_vars, self.z_vars, 
-                   self.eta_vars, self.dual_vars, iteration)
+            
+            # Send delta update (workers maintain full state internally)
+            task = ('SOLVE', group_id, consensus_deltas[group_id], 
+                   self.z_vars, self.eta_vars, self.dual_vars, iteration)
             self._task_queues[worker_id].put(task)
         
-        # Collect results
+        # Collect results (workers return FULL consensus, not sparse)
         for _ in range(num_groups):
-            msg_type, group_id, group_consensus, error = self._result_queue.get()
-            
-            if msg_type != 'SOLVE_RESULT' or error:
-                raise RuntimeError(error or f"Unexpected message: {msg_type}")
-            
-            # Update consensus variables in main process
-            self.consensus_vars[group_id] = group_consensus
-            # Also update main process subproblem for result extraction
-            self.vehicle_subproblems[group_id].consensus_vars = group_consensus
+            try:
+                msg_type, group_id, group_consensus, error = self._result_queue.get(timeout=120)
+                
+                if msg_type != 'SOLVE_RESULT' or error:
+                    raise RuntimeError(error or f"Unexpected message: {msg_type}")
+                
+                # Update with full consensus from worker (not a sparse update)
+                self.consensus_vars[group_id] = group_consensus
+                
+                # Also update main process subproblem for result extraction
+                self.vehicle_subproblems[group_id].consensus_vars = group_consensus
+                
+            except queue.Empty:
+                raise RuntimeError(f"Timeout waiting for results")
     
     def _update_vehicle_subproblems(self, iteration):
         """
@@ -680,7 +730,7 @@ class DecentralizedDispatch_Parallel:
                                 y_star_tot_sum += self.consensus_vars[group_id].get(key, 0.0)
                                 total_vehicles += 1
                                 break  # Vehicle found in this group, move to next vehicle
-                    
+                        
                     # Store averaged value
                     z_bar_key = ('Y_star_tot', q, r)
                     z_bar_tnc[z_bar_key] = y_star_tot_sum / max(total_vehicles, 1)
@@ -701,7 +751,7 @@ class DecentralizedDispatch_Parallel:
                                     y_sum += self.consensus_vars[group_id].get(key, 0.0)
                                     total_vehicles_y += 1
                                     break
-                        
+            
                         z_bar_key_y = ('Y', q, r, tau)
                         z_bar_tnc[z_bar_key_y] = y_sum / max(total_vehicles_y, 1)
         
@@ -735,7 +785,7 @@ class DecentralizedDispatch_Parallel:
                                 gamma_sum += self.consensus_vars[group_id].get(consensus_key, 0.0)
                                 total_vehicles += 1
                                 break  # Vehicle found in this group, move to next vehicle
-                    
+            
                     # Store averaged value in the format expected by charging station operator
                     key = ("gamma_hat_ch_dch", tau)
                     z_avg_station[key] = gamma_sum / max(total_vehicles, 1)
@@ -808,6 +858,7 @@ class DecentralizedDispatch_Parallel:
     def _check_convergence(self, iteration):
         """
         Check ADMM convergence based on primal and dual residuals.
+        Adaptively update rho to balance primal and dual residuals (conservative for MILP).
         """
         # Compute primal residual: ||z_avg - eta||
         primal_residual_squared = 0.0
@@ -849,6 +900,23 @@ class DecentralizedDispatch_Parallel:
         
         print(f"  Primal residual: {primal_residual:.6f}")
         print(f"  Dual residual: {dual_residual:.6f}")
+        print(f"  Current rho: {self.rho:.4f}")
+        
+        # Conservative adaptive rho scaling for MILP subproblems
+        # Only adjust every 5 iterations and use smaller scaling factors
+        if iteration > 0 and iteration % 5 == 0 and hasattr(self, 'prev_eta_vars'):
+            old_rho = self.rho
+            
+            # More conservative: only adjust if residuals differ by factor of 50
+            # Use smaller scaling factor (1.5x instead of 2x)
+            if primal_residual > 100 * dual_residual and primal_residual > self.convergence_tol:
+                self.rho *= 1.2
+                print(f"  Increasing rho: {old_rho:.4f} -> {self.rho:.4f}")
+                self._update_rho_in_subproblems()
+            elif dual_residual > 100 * primal_residual and dual_residual > self.convergence_tol:
+                self.rho /= 1.2
+                print(f"  Decreasing rho: {old_rho:.4f} -> {self.rho:.4f}")
+                self._update_rho_in_subproblems()
                 
         # Check both primal and dual residuals for convergence
         converged = (primal_residual < self.convergence_tol and 
@@ -856,7 +924,35 @@ class DecentralizedDispatch_Parallel:
 
         return converged and iteration >= 1
 
-    
+    def _update_rho_in_subproblems(self):
+        """
+        Update rho parameter in all vehicle subproblems and coordinators.
+        For parallel execution, this updates the worker processes.
+        """
+        # Update vehicle subproblems
+        for group_id in range(len(self.vehicle_groups)):
+            self.vehicle_subproblems[group_id].rho = self.rho
+        
+        # Update TNC coordinator
+        self.tnc.rho = self.rho
+        
+        # Update charging station operators
+        for q in self.charging_station_operators:
+            self.charging_station_operators[q].rho = self.rho
+        
+        # For parallel execution, update workers
+        if hasattr(self, '_workers') and self._workers:
+            # Send rho update to all workers
+            for worker_id in range(len(self._workers)):
+                task = ('UPDATE_RHO', self.rho)
+                self._task_queues[worker_id].put(task)
+            
+            # Wait for acknowledgment from all workers
+            for _ in range(len(self._workers)):
+                msg_type, worker_id, error = self._result_queue.get()
+                if msg_type != 'RHO_UPDATE_COMPLETE':
+                    print(f"Warning: Worker {worker_id} rho update failed")
+
     def _extract_admm_results(self):
         """
         Extract the final ADMM results from all vehicle group subproblems.
