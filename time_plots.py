@@ -3,7 +3,8 @@ import numpy as np
 from typing import Dict, List, Optional
 
 def plot_time_series(stats: Dict, variables: List[str], title: Optional[str] = None, 
-                    figsize: tuple = (12, 6), save_path: Optional[str] = None):
+                    figsize: tuple = (12, 6), save_path: Optional[str] = None,
+                    close_after_save: bool = False, timestep_seconds: int = 300):
     """
     Create time series plots for specified variables from simulation statistics.
     
@@ -19,6 +20,8 @@ def plot_time_series(stats: Dict, variables: List[str], title: Optional[str] = N
         title: Optional title for the plot
         figsize: Tuple specifying figure size (width, height)
         save_path: Optional path to save the plot
+        close_after_save: If True, close the figure after saving
+        timestep_seconds: Length of each timestep in seconds (default: 300)
     """
     # Variable name mappings for labels
     label_map = {
@@ -43,13 +46,15 @@ def plot_time_series(stats: Dict, variables: List[str], title: Optional[str] = N
     plt.figure(figsize=figsize)
     
     time_steps = stats['cumulative_stats']['time_steps']
+    # Convert timesteps to hours
+    time_hours = [t * timestep_seconds / 3600 for t in time_steps]
     
     for var in variables:
         if var not in stats['cumulative_stats']:
             print(f"Warning: Variable {var} not found in statistics")
             continue
             
-        plt.plot(time_steps, 
+        plt.plot(time_hours, 
                 stats['cumulative_stats'][var],
                 label=label_map.get(var, var),
                 color=color_map.get(var, 'gray'),
@@ -59,10 +64,13 @@ def plot_time_series(stats: Dict, variables: List[str], title: Optional[str] = N
                 linewidth=2)
     
     # Increase font sizes
-    plt.xlabel('Time Step', fontsize=14)
+    plt.xlabel('Time (hours)', fontsize=14)
     plt.ylabel('Value', fontsize=14)
     plt.xticks(fontsize=12)
     plt.yticks(fontsize=12)
+    
+    # Set x-axis limits to 2-18 hours
+    plt.xlim(2, 18)
     
     # Remove top and right spines
     plt.gca().spines['top'].set_visible(False)
@@ -78,5 +86,9 @@ def plot_time_series(stats: Dict, variables: List[str], title: Optional[str] = N
     
     if save_path:
         plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"✓ Figure saved to: {save_path}")
     
-    plt.show()
+    if close_after_save:
+        plt.close()
+    else:
+        plt.show()

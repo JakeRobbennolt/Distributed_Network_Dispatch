@@ -114,6 +114,10 @@ class SAEVSimulator:
         self._persistent_task_queues = None
         self._persistent_result_queue = None
         
+        # NEW: Initialize passenger tracking for waiting times (cohort-based)
+        # Each queue (q,r) has a list of cohorts: [(arrival_time, count), ...]
+        self.passenger_cohorts = defaultdict(list)  # (q,r) -> [(time, count), ...]
+        
         # Create persistent workers if using parallel decentralized dispatch
         if not self.is_centralized and self.parallel_groups and len(self.vehicle_groups) > 1:
             print("Simulator: Creating persistent workers for all timesteps...")
@@ -131,7 +135,10 @@ class SAEVSimulator:
                 'vehicle_locations': [],
                 'vehicle_availability': [],
                 'vehicle_energy': [],
-                'decisions': []
+                'decisions': [],
+                'passenger_arrivals': [],  # NEW: arrivals per OD pair at each timestep
+                'service_rates': [],       # NEW: service counts per OD pair at each timestep
+                'waiting_times': []        # MODIFIED: dict of {(q,r): [wait_times]} per timestep
             }
         else:
             # Minimal history (summary stats only)
@@ -263,6 +270,15 @@ class SAEVSimulator:
         assert self.e_v.shape == (self.num_vehicles,)
         
         self.current_time = 0
+        
+        # NEW: Initialize cohorts for any existing passengers in initial queue
+        # Assume they all arrived at time 0
+        self.passenger_cohorts.clear()
+        for q in range(self.num_nodes):
+            for r in range(self.num_nodes):
+                if q != r and self.w_qr[q, r] > 0:
+                    self.passenger_cohorts[(q, r)].append((0, int(self.w_qr[q, r])))
+        
         self._record_state(None)
         
         if self.verbose:
@@ -291,8 +307,13 @@ class SAEVSimulator:
                 self.e_v.tolist()
             )
             
-            # Update simulation state (vectorized)
-            self._update_simulation_vectorized(result)
+            # Update simulation state (vectorized) and get stats
+            stats = self._update_simulation_vectorized(result)
+            
+            # Merge stats into result for recording
+            result['arrivals'] = stats['arrivals']
+            result['service_counts'] = stats['service_counts']
+            result['waiting_times'] = stats['waiting_times']
             
             # Record state
             self._record_state(result)
@@ -315,6 +336,11 @@ class SAEVSimulator:
             'charging': 0,
             'discharging': 0
         }
+        
+        # NEW: Track service rates per OD pair (using y, not Y)
+        service_counts = {}  # (q,r) -> count of y movements (potential service)
+        waiting_times_by_od = {}   # MODIFIED: {(q,r): [wait_times]} for served passengers
+        
         # Get available vehicles mask
         available_mask = (self.t_v == 0)
 
@@ -329,6 +355,9 @@ class SAEVSimulator:
             # Check for movements
             for (vid, q, r), value in y_decisions.items():
                 if vid == v and value == 1 and q == current_node:
+                    # NEW: Count this as a potential service for OD pair (q,r)
+                    service_counts[(q, r)] = service_counts.get((q, r), 0) + 1
+                    
                     # Determine if passenger service
                     has_passenger = Y_decisions.get((v, q, r), 0) == 1
                     is_current = Y_star_decisions.get((v, q, r), 0) == 1
@@ -338,6 +367,28 @@ class SAEVSimulator:
                         if self.w_qr[q, r] > 0:
                             self.w_qr[q, r] -= 1
                             stats['passengers'] += 1
+                            
+                            # MODIFIED: Calculate waiting time and store by OD pair
+                            if (q, r) in self.passenger_cohorts and self.passenger_cohorts[(q, r)]:
+                                # Serve from oldest cohort (FIFO)
+                                oldest_cohort_time, oldest_cohort_count = self.passenger_cohorts[(q, r)][0]
+                                # Waiting time = time when served - time when arrived
+                                wait_time = self.current_time - oldest_cohort_time
+                                
+                                # Store waiting time by OD pair
+                                if (q, r) not in waiting_times_by_od:
+                                    waiting_times_by_od[(q, r)] = []
+                                waiting_times_by_od[(q, r)].append(wait_time)
+                                
+                                # Decrement cohort count
+                                if oldest_cohort_count > 1:
+                                    self.passenger_cohorts[(q, r)][0] = (oldest_cohort_time, oldest_cohort_count - 1)
+                                else:
+                                    # Remove empty cohort
+                                    self.passenger_cohorts[(q, r)].pop(0)
+                            else:
+                                # Edge case: serving from queue but no cohort tracked (shouldn't happen in normal operation)
+                                print(f"Warning: Served passenger from ({q},{r}) but no cohort exists")
                         else:
                             print(f"Warning: Vehicle {v} attempted to pick up passenger from empty queue {q}->{r}")
                             continue  # Skip if queue empty
@@ -366,11 +417,30 @@ class SAEVSimulator:
                         energy_loss = rate * self.Gamma_dch
                         self.e_v[v] = max(self.e_min, self.e_v[v] - energy_loss)
                         stats['discharging'] += 1
+                        print(f"  Vehicle {v} DISCHARGED at node {q}: -{energy_loss:.2f} kWh (rate={rate:.4f})")
                         break
         
-        # Generate new arrivals (vectorized Poisson)
+        # IMPORTANT: Generate new arrivals AFTER serving passengers
+        # This ensures waiting time calculation is correct:
+        # - Passengers arriving NOW (at current_time) will be served in FUTURE timesteps
+        # - Their waiting time = (future_time - current_time)
         new_arrivals = np.random.poisson(self.d_qr * self.timestep)
         self.w_qr += new_arrivals.astype(np.int32)
+        
+        # NEW: Track arrivals per OD pair and add to cohorts
+        # These passengers arrive at current_time and will wait until served
+        arrivals_dict = {}
+        for q in range(self.num_nodes):
+            for r in range(self.num_nodes):
+                if q != r and new_arrivals[q, r] > 0:
+                    arrivals_dict[(q, r)] = int(new_arrivals[q, r])
+                    # Add new cohort of passengers arriving at current_time
+                    self.passenger_cohorts[(q, r)].append((self.current_time, int(new_arrivals[q, r])))
+        
+        # Store in stats for recording
+        stats['arrivals'] = arrivals_dict
+        stats['service_counts'] = service_counts  # Now counts all y=1 movements per OD pair
+        stats['waiting_times'] = waiting_times_by_od  # MODIFIED: dict of {(q,r): [wait_times]}
         
         #if self.verbose:
         print(f"Movements: {stats['movements']}, "
@@ -387,8 +457,7 @@ class SAEVSimulator:
             'y': y, 'Y': Y, 'Y_star': Y_star,
             'gamma_ch': gamma_ch, 'gamma_dch': gamma_dch
         }
-        self._update_simulation_vectorized(result)
-        return self.w_qr.tolist(), self.x_v.tolist(), self.t_v.tolist(), self.e_v.tolist()
+        return self._update_simulation_vectorized(result)
     
     def _record_state(self, decisions):
         """Record the current simulation state (optimized for memory)."""
@@ -401,6 +470,16 @@ class SAEVSimulator:
             self.history['vehicle_availability'].append(self.t_v.copy())
             self.history['vehicle_energy'].append(self.e_v.copy())
             self.history['decisions'].append(decisions)
+            
+            # MODIFIED: Record arrivals, service rates, and waiting times by OD pair
+            if decisions and 'arrivals' in decisions:
+                self.history['passenger_arrivals'].append(decisions['arrivals'].copy())
+                self.history['service_rates'].append(decisions['service_counts'].copy())
+                self.history['waiting_times'].append(decisions['waiting_times'].copy())  # Now dict of {(q,r): [wait_times]}
+            else:
+                self.history['passenger_arrivals'].append({})
+                self.history['service_rates'].append({})
+                self.history['waiting_times'].append({})  # Empty dict instead of empty list
         else:
             # Minimal storage (summary statistics only)
             self.history['total_queue_length'].append(int(self.w_qr.sum()))

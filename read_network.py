@@ -61,7 +61,7 @@ def load_tntp_demand(trips_file_path):
 
 
 
-def get_network():
+def get_network(demand_scale):
     link_file = "networks/SiouxFalls/SiouxFalls_net.tntp"
     G = load_tntp_links_to_graph(link_file)
     nodes = sorted(G.nodes)
@@ -81,7 +81,7 @@ def get_network():
     total_demand = d_qr.sum()
     #scaling_factor = 10115 / total_demand #match hourly demand of kang and levin
     #scaling_factor = 5000 / total_demand #
-    scaling_factor = 250 / total_demand #50
+    scaling_factor = demand_scale / total_demand #50
     d_qr = d_qr * scaling_factor / 3600  # 3600 seconds in an hour
 
     
