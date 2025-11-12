@@ -4,8 +4,8 @@ import os
 
 num_vehicles = 100 # Number of vehicles
 total_timesteps = 120  # Total time steps used in the simulation
-T = 6 # Time horizon (Time-steps)
-timestamp = "20251102_012812"  # Replace with the actual timestamp from your saved file
+T = 18 # Time horizon (Time-steps)
+timestamp = "20251104_085807"  # Replace with the actual timestamp from your saved file
 
 base_path = os.path.dirname(os.path.abspath(__file__))
 results_dir = os.path.join(base_path, 'results')

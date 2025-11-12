@@ -3,6 +3,136 @@ import numpy as np
 from typing import Dict, List, Tuple, Set, Optional
 from collections import defaultdict
 import copy
+from numba import njit, prange
+
+@njit(cache=True, fastmath=True)
+def _compute_travel_cost_numba(action_type, q, r, tau, 
+                                pressure_rewards, future_rewards,
+                                y_star_tot_linear, y_admm_proximal,
+                                iteration):
+    """Numba-compiled cost computation for travel actions."""
+    if action_type == 0:  # travel_empty
+        return 0.0
+    elif action_type == 1:  # travel_current
+        cost = pressure_rewards[q, r, tau]
+        if iteration > 0:
+            cost += y_star_tot_linear[q, r]
+        return cost
+    else:  # travel_future (action_type == 2)
+        cost = future_rewards[q, r, tau]
+        if iteration > 0:
+            cost += y_admm_proximal[q, r, tau]
+        return cost
+
+@njit(cache=True, fastmath=True)
+def _compute_charge_cost_numba(q, tau, energy_change, mu_ch, T,
+                                gamma_admm_proximal, iteration):
+    """Numba-compiled cost computation for charging."""
+    cost = (mu_ch * energy_change) / T
+    if iteration > 0:
+        cost += gamma_admm_proximal[q, tau]
+    return cost
+
+@njit(cache=True, fastmath=True)
+def _compute_discharge_cost_numba(q, tau, energy_change, mu_dch, mu_T, T,
+                                   gamma_admm_proximal, iteration):
+    """Numba-compiled cost computation for discharging."""
+    time_factor = 1.0 / (tau + 1)  # Same pattern as pressure rewards
+    cost = (-mu_dch * energy_change - mu_T * time_factor) / T
+    if iteration > 0:
+        cost += gamma_admm_proximal[q, tau]
+    return cost
+
+@njit(cache=True, fastmath=True)
+def _shortest_path_dp_numba(num_states, terminal_state_id, start_state_id,
+                            next_state_ids, transitions_offsets,
+                            action_types, action_q, action_r, action_tau, action_energy,
+                            states_by_time_data, states_by_time_offsets,
+                            time_indices,
+                            pressure_rewards, future_rewards,
+                            y_star_tot_linear, y_admm_proximal,
+                            gamma_admm_proximal,
+                            mu_ch, mu_dch, mu_T, T, iteration):
+    """
+    Numba-compiled backward DP for shortest path.
+    Uses CSR-like format with separate 1D arrays for each field.
+    """
+    distances = np.full(num_states, np.inf, dtype=np.float32)
+    distances[terminal_state_id] = 0.0
+    
+    # Parent tracking: parent_id, action_type, transition_idx
+    parents = np.full((num_states, 3), -1, dtype=np.int32)
+    
+    # Process time steps in reverse order
+    for t_idx in range(len(time_indices) - 1, -1, -1):
+        # Get states at this time
+        start_idx = states_by_time_offsets[t_idx]
+        end_idx = states_by_time_offsets[t_idx + 1]
+        
+        # Process each state at this time
+        for state_idx in range(start_idx, end_idx):
+            current_id = states_by_time_data[state_idx]
+            
+            if current_id == terminal_state_id:
+                continue
+            
+            # Get transitions for this state
+            trans_start = transitions_offsets[current_id]
+            trans_end = transitions_offsets[current_id + 1]
+            
+            if trans_start == trans_end:
+                continue
+            
+            best_cost = np.inf
+            best_next_id = -1
+            best_action_type = -1
+            best_trans_idx = -1
+            
+            # Evaluate all transitions
+            for trans_idx in range(trans_start, trans_end):
+                next_id = next_state_ids[trans_idx]
+                a_type = action_types[trans_idx]
+                q = action_q[trans_idx]
+                r = action_r[trans_idx]
+                tau = action_tau[trans_idx]
+                energy_change = action_energy[trans_idx]
+                
+                # Compute cost based on action type
+                if a_type <= 2:  # travel actions
+                    cost = _compute_travel_cost_numba(
+                        a_type, q, r, tau,
+                        pressure_rewards, future_rewards,
+                        y_star_tot_linear, y_admm_proximal,
+                        iteration
+                    )
+                elif a_type == 3:  # charge
+                    cost = _compute_charge_cost_numba(
+                        q, tau, energy_change, mu_ch, T,
+                        gamma_admm_proximal, iteration
+                    )
+                elif a_type == 4:  # discharge
+                    cost = _compute_discharge_cost_numba(
+                        q, tau, energy_change, mu_dch, mu_T, T,
+                        gamma_admm_proximal, iteration
+                    )
+                else:  # idle
+                    cost = 0.0
+                
+                total_cost = cost + distances[next_id]
+                
+                if total_cost < best_cost:
+                    best_cost = total_cost
+                    best_next_id = next_id
+                    best_action_type = a_type
+                    best_trans_idx = trans_idx
+            
+            if best_trans_idx >= 0:
+                distances[current_id] = best_cost
+                parents[current_id, 0] = best_next_id
+                parents[current_id, 1] = best_action_type
+                parents[current_id, 2] = best_trans_idx
+    
+    return distances, parents
 
 class TimeExpandedVehicleGraph:
     """
@@ -18,6 +148,7 @@ class TimeExpandedVehicleGraph:
                  B_qr: List[List[float]],
                  Gamma_ch: float,
                  Gamma_dch: float,
+                 mu_dch: float,
                  e_min: float,
                  e_max: float,
                  T: int,
@@ -31,6 +162,7 @@ class TimeExpandedVehicleGraph:
         self.B_qr = np.array(B_qr)
         self.Gamma_ch = Gamma_ch
         self.Gamma_dch = Gamma_dch
+        self.mu_dch = mu_dch
         self.e_min = e_min
         self.e_max = e_max
         self.T = T
@@ -56,6 +188,9 @@ class TimeExpandedVehicleGraph:
         self.travel_times = np.zeros((self.num_nodes, self.num_nodes), dtype=np.int32)
         self.energy_consumption = np.zeros((self.num_nodes, self.num_nodes), dtype=np.float32)
         
+        self.min_energy_to_charger = self._precompute_min_energy_to_charger()
+        self.e_min_adaptive = self.e_min + self.min_energy_to_charger
+
         for q in range(self.num_nodes):
             for r in range(self.num_nodes):
                 if q != r:
@@ -75,6 +210,34 @@ class TimeExpandedVehicleGraph:
             'iteration': 0
         }
     
+    def _precompute_min_energy_to_charger(self) -> np.ndarray:
+        """
+        Pre-compute minimum energy needed to reach nearest charging station from each node.
+        Simply looks up B_qr for all charging stations. O(N^2) - extremely fast!
+        
+        Returns:
+            np.ndarray: min_energy[q] = minimum energy to reach any charging station from node q
+        """
+        # Identify charging station nodes
+        charging_nodes = [q for q in range(self.num_nodes) if self.N_q[q] > 0]
+        
+        if len(charging_nodes) == 0:
+            # No charging stations - return zeros (shouldn't happen in practice)
+            return np.zeros(self.num_nodes, dtype=np.float32)
+        
+        min_energy = np.zeros(self.num_nodes, dtype=np.float32)
+        
+        for q in range(self.num_nodes):
+            if self.N_q[q] > 0:
+                # Already at a charging station
+                min_energy[q] = 0.0
+            else:
+                # Find minimum energy to reach any charging station
+                # B_qr[q][r] = energy from q to r
+                min_energy[q] = min(self.B_qr[q][r] for r in charging_nodes)
+        
+        return min_energy
+    
     def _get_or_create_state_id(self, q: int, t: int, e: float) -> int:
         """Get or create state ID for (q, t, e) tuple."""
         # Quantize energy to reduce state space
@@ -90,6 +253,37 @@ class TimeExpandedVehicleGraph:
         self.num_states += 1
         return state_id
 
+    def _convert_to_csr_format(self):
+        """Convert ragged transition lists to CSR format with separate 1D arrays."""
+        total_transitions = sum(len(t) for t in self.transitions)
+        
+        # Allocate 1D arrays
+        self.next_state_ids = np.empty(total_transitions, dtype=np.int32)
+        self.action_types = np.empty(total_transitions, dtype=np.int32)
+        self.action_q = np.empty(total_transitions, dtype=np.int32)
+        self.action_r = np.empty(total_transitions, dtype=np.int32)
+        self.action_tau = np.empty(total_transitions, dtype=np.int32)
+        self.action_energy = np.empty(total_transitions, dtype=np.float32)
+        self.transitions_offsets = np.empty(self.num_states + 1, dtype=np.int32)
+        
+        offset = 0
+        for state_id in range(self.num_states):
+            self.transitions_offsets[state_id] = offset
+            trans = self.transitions[state_id]
+            actions = self.action_data[state_id]
+            
+            for i in range(len(trans)):
+                self.next_state_ids[offset] = trans[i, 0]
+                self.action_types[offset] = trans[i, 1]
+                action_idx = trans[i, 2]
+                self.action_q[offset] = int(actions[action_idx, 0])
+                self.action_r[offset] = int(actions[action_idx, 1])
+                self.action_tau[offset] = int(actions[action_idx, 2])
+                self.action_energy[offset] = actions[action_idx, 3]
+                offset += 1
+        
+        self.transitions_offsets[self.num_states] = offset
+    
     def _build_reachable_graph(self, start_location: int, start_time: int, start_energy: float, w_qr, d_qr):
         """Build graph using NumPy arrays for compact storage."""
         # Reset
@@ -137,7 +331,7 @@ class TimeExpandedVehicleGraph:
                     travel_time = self.travel_times[q, r]
                     energy_cons = self.energy_consumption[q, r]
                     
-                    if e - energy_cons >= self.e_min:
+                    if e - energy_cons >= self.e_min_adaptive[r]:
                         new_energy = e - energy_cons
                         new_time = t + travel_time
                         
@@ -160,9 +354,10 @@ class TimeExpandedVehicleGraph:
                             trans_list.append([next_id, 1, len(action_list)])
                             action_list.append([q, r, t, 0])
                         
-                        # Travel future: [next_id, 2, q, r, t, 0]
-                        trans_list.append([next_id, 2, len(action_list)])
-                        action_list.append([q, r, t, 0])
+                        if t > 0:
+                            # Travel future: [next_id, 2, q, r, t, 0]
+                            trans_list.append([next_id, 2, len(action_list)])
+                            action_list.append([q, r, t, 0])
             
             # Charging
             if e < self.e_max and self.N_q[q] > 0:
@@ -184,7 +379,7 @@ class TimeExpandedVehicleGraph:
                 action_list.append([q, 0, t, optimal_charge])
             
             # Discharging
-            if e > self.e_min and self.N_q[q] > 0 and self.Gamma_dch > 0:
+            if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0:
                 optimal_discharge = min(self.Gamma_dch, e - self.e_min)
                 new_energy = e - optimal_discharge
                 new_time = t + 1
@@ -224,8 +419,27 @@ class TimeExpandedVehicleGraph:
         # Convert states_by_time to NumPy arrays
         for t in self.states_by_time:
             self.states_by_time[t] = np.array(self.states_by_time[t], dtype=np.int32)
+        
+        # Convert to CSR format for faster access
+        self._convert_to_csr_format()
+        
+        # Pre-compute states_by_time arrays for Numba
+        time_indices = sorted(self.states_by_time.keys())
+        total_states_indexed = sum(len(self.states_by_time[t]) for t in time_indices)
+        
+        self.states_by_time_data = np.empty(total_states_indexed, dtype=np.int32)
+        self.states_by_time_offsets = np.empty(len(time_indices) + 1, dtype=np.int32)
+        self.time_indices = np.array(time_indices, dtype=np.int32)
+        
+        offset = 0
+        for idx, t in enumerate(time_indices):
+            self.states_by_time_offsets[idx] = offset
+            states = self.states_by_time[t]
+            self.states_by_time_data[offset:offset + len(states)] = states
+            offset += len(states)
+        self.states_by_time_offsets[len(time_indices)] = offset
     
-        print(f"Vehicle {self.vehicle_id}: Built {self.num_states} states")
+        #print(f"Vehicle {self.vehicle_id}: Built {self.num_states} states")
 
     def prepare_cost_computation(self, 
                                 w_qr: List[List[int]],
@@ -246,32 +460,40 @@ class TimeExpandedVehicleGraph:
         params = self.cost_params
         params['mu_ch'] = mu_ch
         params['mu_dch'] = mu_dch
+        params['mu_T'] = mu_T
         params['iteration'] = iteration
         
-        # Pre-compute reward arrays (dense, vectorized)
+        # Pre-compute reward arrays (dense, vectorized) - only allocate once
         if params['pressure_rewards'] is None:
             params['pressure_rewards'] = np.zeros((self.num_nodes, self.num_nodes, self.T + 1), dtype=np.float32)
             params['future_rewards'] = np.zeros((self.num_nodes, self.num_nodes, self.T + 1), dtype=np.float32)
         
         w_qr_arr = np.array(w_qr, dtype=np.float32)
         
-        for tau in range(self.T + 1):
-            tau_factor = 1.0 / (tau + 1)
-            params['pressure_rewards'][:, :, tau] = -(mu_w * w_qr_arr + mu_T * tau_factor) / self.T
-            params['future_rewards'][:, :, tau] = -(mu_Y * tau_factor) / self.T
+        # Vectorized computation across all timesteps
+        tau_factors = 1.0 / (np.arange(self.T + 1) + 1)
+        params['pressure_rewards'][:] = -(mu_w * w_qr_arr[:, :, np.newaxis] + mu_T * tau_factors) / self.T
+        params['future_rewards'][:] = -(mu_Y * tau_factors) / self.T
         
         if iteration == 0:
-            params['y_star_tot_linear'] = None
-            params['y_admm_proximal'] = None
-            params['gamma_admm_proximal'] = None
+            # Allocate zero arrays for first iteration
+            if params['y_star_tot_linear'] is None:
+                params['y_star_tot_linear'] = np.zeros((self.num_nodes, self.num_nodes), dtype=np.float32)
+                params['y_admm_proximal'] = np.zeros((self.num_nodes, self.num_nodes, self.T + 1), dtype=np.float32)
+                params['gamma_admm_proximal'] = np.zeros((self.num_nodes, self.T + 1), dtype=np.float32)
+            else:
+                # Reset to zero
+                params['y_star_tot_linear'][:] = 0.0
+                params['y_admm_proximal'][:] = 0.0
+                params['gamma_admm_proximal'][:] = 0.0
             return
         
-        # Sparse consensus arrays (only non-zero entries)
-        params['y_star_tot_linear'] = np.zeros((self.num_nodes, self.num_nodes), dtype=np.float32)
-        params['y_admm_proximal'] = np.zeros((self.num_nodes, self.num_nodes, self.T + 1), dtype=np.float32)
-        params['gamma_admm_proximal'] = np.zeros((self.num_nodes, self.T + 1), dtype=np.float32)
+        # Zero out arrays (faster than re-allocating)
+        params['y_star_tot_linear'][:] = 0.0
+        params['y_admm_proximal'][:] = 0.0
+        params['gamma_admm_proximal'][:] = 0.0
         
-        # Y_star_tot linearized penalties
+        # Y_star_tot linearized penalties - VEHICLE SPECIFIC
         for q in range(self.num_nodes):
             for r in range(self.num_nodes):
                 if q != r:
@@ -281,47 +503,49 @@ class TimeExpandedVehicleGraph:
                     u = dual_vars.get('tnc', {}).get(('Y_star_tot', q, r), 0.0)
                     
                     delta = -z_k + z_bar - eta + u
-                    params['y_star_tot_linear'][q, r] = rho * (0.5 + delta) + epsilon * (0.5 - z_k)
+                    penalty = rho * (0.5 + delta) + epsilon * (0.5 - z_k)
+                    params['y_star_tot_linear'][q, r] = penalty
         
-        # Y ADMM + proximal
+        # Y ADMM + proximal - VEHICLE SPECIFIC
         tnc_z = z_vars.get('tnc', {})
         tnc_eta = eta_vars.get('tnc', {})
         tnc_dual = dual_vars.get('tnc', {})
         
-        for y_key in consensus_vars:
-            if y_key[0] == 'Y' and y_key[1] == self.vehicle_id:
-                z_v_k = consensus_vars[y_key]
-                q, r, tau = y_key[2], y_key[3], y_key[4]
-                
-                tnc_y_key = ('Y', q, r, tau)
-                z_bar_k = tnc_z.get(tnc_y_key, 0.0)
-                eta_bar_k = tnc_eta.get(tnc_y_key, 0.0)
-                u_k = tnc_dual.get(tnc_y_key, 0.0)
-                
-                constant_term = -z_v_k + z_bar_k - eta_bar_k + u_k
-                params['y_admm_proximal'][q, r, tau] = rho * (0.5 + constant_term) + epsilon * (0.5 - z_v_k)
+        for q in range(self.num_nodes):
+            for r in range(self.num_nodes):
+                if q != r:
+                    for tau in range(self.T + 1):
+                        y_key = ('Y', self.vehicle_id, q, r, tau)
+                        z_v_k = consensus_vars.get(y_key, 0.0)
+                        
+                        tnc_y_key = ('Y', q, r, tau)
+                        z_bar_k = tnc_z.get(tnc_y_key, 0.0)
+                        eta_bar_k = tnc_eta.get(tnc_y_key, 0.0)
+                        u_k = tnc_dual.get(tnc_y_key, 0.0)
+                        
+                        constant_term = -z_v_k + z_bar_k - eta_bar_k + u_k
+                        penalty = rho * (0.5 + constant_term) + epsilon * (0.5 - z_v_k)
+                        params['y_admm_proximal'][q, r, tau] = penalty
         
-        # Gamma ADMM + proximal
+        # Gamma ADMM + proximal - VEHICLE SPECIFIC
         for q in range(self.num_nodes):
             if q in dual_vars.get('charging_stations', {}):
                 cs_z = z_vars.get('charging_stations', {}).get(q, {})
                 cs_eta = eta_vars.get('charging_stations', {}).get(q, {})
                 cs_dual = dual_vars['charging_stations'][q]
                 
-                for gamma_key in consensus_vars:
-                    if (gamma_key[0] == 'gamma_hat_ch_dch' and 
-                        gamma_key[1] == self.vehicle_id and gamma_key[2] == q):
-                        
-                        tau = gamma_key[3]
-                        z_v_k = consensus_vars[gamma_key]
-                        
-                        cs_key = ('gamma_hat_ch_dch', q, tau)
-                        z_bar_k = cs_z.get(cs_key, 0.0)
-                        eta_bar_k = cs_eta.get(cs_key, 0.0)
-                        u_k = cs_dual.get(cs_key, 0.0)
-                        
-                        constant_term = -z_v_k + z_bar_k - eta_bar_k + u_k
-                        params['gamma_admm_proximal'][q, tau] = rho * (0.5 + constant_term) + epsilon * (0.5 - z_v_k)
+                for tau in range(self.T + 1):
+                    gamma_key = ('gamma_hat_ch_dch', self.vehicle_id, q, tau)
+                    z_v_k = consensus_vars.get(gamma_key, 0.0)
+                    
+                    cs_key = ('gamma_hat_ch_dch', q, tau)
+                    z_bar_k = cs_z.get(cs_key, 0.0)
+                    eta_bar_k = cs_eta.get(cs_key, 0.0)
+                    u_k = cs_dual.get(cs_key, 0.0)
+                    
+                    constant_term = -z_v_k + z_bar_k - eta_bar_k + u_k
+                    penalty = rho * (0.5 + constant_term) + epsilon * (0.5 - z_v_k)
+                    params['gamma_admm_proximal'][q, tau] = penalty
     
     def _compute_transition_cost(self, action_type: int, action_params: np.ndarray) -> float:
         """Vectorized cost computation using NumPy arrays."""
@@ -361,43 +585,36 @@ class TimeExpandedVehicleGraph:
             return 0.0
     
     def solve_shortest_path(self) -> Tuple[Dict, float]:
-        """Optimized shortest path using NumPy arrays."""
+        """Optimized shortest path using Numba-compiled DP."""
         if self.num_states == 0:
             return {}, float('inf')
         
-        # Initialize distance array
-        distances = np.full(self.num_states, np.inf, dtype=np.float32)
-        distances[self.terminal_state_id] = 0.0
-        
-        # Parent tracking: [parent_state_id, action_type, action_idx]
-        parents = np.full((self.num_states, 3), -1, dtype=np.int32)
-        
-        # Backward DP
-        for t in sorted(self.states_by_time.keys(), reverse=True):
-            state_ids = self.states_by_time[t]
-            
-            for current_id in state_ids:
-                if current_id == self.terminal_state_id:
-                    continue
-                
-                trans = self.transitions[current_id]
-                actions = self.action_data[current_id]
-                
-                if len(trans) == 0:
-                    continue
-                
-                # Vectorized cost computation for all transitions
-                costs = np.array([
-                    self._compute_transition_cost(trans[i, 1], actions[trans[i, 2]])
-                    for i in range(len(trans))
-                ], dtype=np.float32)
-                
-                next_distances = distances[trans[:, 0]]
-                total_costs = costs + next_distances
-                
-                best_idx = np.argmin(total_costs)
-                distances[current_id] = total_costs[best_idx]
-                parents[current_id] = trans[best_idx]
+        # Use Numba-compiled backward DP
+        distances, parents = _shortest_path_dp_numba(
+            self.num_states,
+            self.terminal_state_id,
+            self.start_state_id,
+            self.next_state_ids,
+            self.transitions_offsets,
+            self.action_types,
+            self.action_q,
+            self.action_r,
+            self.action_tau,
+            self.action_energy,
+            self.states_by_time_data,
+            self.states_by_time_offsets,
+            self.time_indices,
+            self.cost_params['pressure_rewards'],
+            self.cost_params['future_rewards'],
+            self.cost_params['y_star_tot_linear'],
+            self.cost_params['y_admm_proximal'],
+            self.cost_params['gamma_admm_proximal'],
+            self.cost_params['mu_ch'],
+            self.cost_params['mu_dch'],
+            self.cost_params['mu_T'],
+            self.T,
+            self.cost_params['iteration']
+        )
         
         best_cost = distances[self.start_state_id]
         
@@ -417,10 +634,14 @@ class TimeExpandedVehicleGraph:
         # Follow parent pointers
         current_id = self.start_state_id
         while current_id != self.terminal_state_id and parents[current_id, 0] != -1:
-            next_id, action_type, action_idx = parents[current_id]
-            action_params = self.action_data[current_id][action_idx]
+            next_id = parents[current_id, 0]
+            action_type = parents[current_id, 1]
+            trans_idx = parents[current_id, 2]
             
-            q, r, tau = int(action_params[0]), int(action_params[1]), int(action_params[2])
+            q = self.action_q[trans_idx]
+            r = self.action_r[trans_idx]
+            tau = self.action_tau[trans_idx]
+            energy_change = self.action_energy[trans_idx]
             
             if action_type == 0:  # travel_empty
                 decisions['y'][(self.vehicle_id, q, r, tau)] = 1
@@ -434,21 +655,21 @@ class TimeExpandedVehicleGraph:
                 decisions['y'][(self.vehicle_id, q, r, tau)] = 1
                 decisions['Y'][(self.vehicle_id, q, r, tau)] = 1
             elif action_type == 3:  # charge
-                energy_change = action_params[3]
                 decisions['gamma_ch'][(self.vehicle_id, q, tau)] = min(1.0, energy_change / self.Gamma_ch)
                 decisions['gamma_hat_ch'][(self.vehicle_id, q, tau)] = 1
                 decisions['gamma_hat_ch_dch'][(self.vehicle_id, q, tau)] = 1
+                #print(f"Vehicle {self.vehicle_id} CHARGING at node {q}, tau={tau}: energy={energy_change:.2f}")  # DEBUG
             elif action_type == 4:  # discharge
-                energy_change = action_params[3]
                 decisions['gamma_dch'][(self.vehicle_id, q, tau)] = min(1.0, energy_change / self.Gamma_dch)
                 decisions['gamma_hat_dch'][(self.vehicle_id, q, tau)] = 1
                 decisions['gamma_hat_ch_dch'][(self.vehicle_id, q, tau)] = 1
-            
+                #print(f"Vehicle {self.vehicle_id} DISCHARGING at node {q}, tau={tau}: energy={energy_change:.2f}, cost={-self.cost_params['mu_dch']*energy_change/self.T:.4f}")  # DEBUG
             current_id = next_id
         
         for key, count in y_star_tot_counter.items():
             decisions['Y_star_tot'][key] = float(count)
         
+        #print(f"Vehicle {self.vehicle_id}: Shortest path cost = {best_cost}")
         return decisions, float(best_cost)
 
 
@@ -486,7 +707,13 @@ class VehicleGroupSubproblem:
 
         # Random epsilon for stabilization (matching MIP approach)
         np.random.seed(group_id+123)
-        self.epsilon = np.random.uniform(0.5, 1.5)
+        #self.epsilon = np.random.uniform(1, 10)
+
+        base_epsilon = 1.0  # Test values: 15, 25, 40, 75
+        noise = np.random.uniform(0.75, 1.25)  # Small randomization
+        self.epsilon = base_epsilon * noise
+
+        #print(f"Vehicle group {group_id}: Using epsilon = {self.epsilon:.4f} for stabilization")
         
         # Create time-expanded graphs for each vehicle
         self.vehicle_graphs = {}
@@ -499,6 +726,7 @@ class VehicleGroupSubproblem:
                 B_qr=B_qr,
                 Gamma_ch=Gamma_ch,
                 Gamma_dch=Gamma_dch,
+                mu_dch=mu_dch,
                 e_min=e_min,
                 e_max=e_max,
                 T=T,
@@ -561,22 +789,10 @@ class VehicleGroupSubproblem:
             print(f"Vehicle group {self.group_id}: No problem data available")
             return
         
-        # Extract group-specific consensus variables (matching vehicles.py pattern)
-        group_consensus = consensus_vars.get(self.group_id, {})
+        # consensus_vars is already group-specific from dispatcher
+        group_consensus = consensus_vars
         
-        if iteration <= 2 and self.verbose:
-            print(f"\n=== GROUP {self.group_id} ITERATION {iteration} DEBUG ===")
-            print(f"Size of group_consensus: {len(group_consensus)}")
-            if group_consensus:
-                items_gt_zero = {k: v for k, v in group_consensus.items() if v > 0}
-                print(f"Items with value > 0: {len(items_gt_zero)}")
-                if items_gt_zero:
-                    sample = list(items_gt_zero.items())[:30]
-                    print(f"Sample from group_consensus (>0): {sample}")
-                else:
-                    print("No items with value > 0")
-        
-        # Initialize combined solution (matching vehicles.py structure)
+        # Initialize combined solution
         combined_solution = {
             'objective_value': 0.0,
             'y': {},
@@ -642,6 +858,7 @@ class VehicleGroupSubproblem:
                 gamma_dch_val = vehicle_decisions.get('gamma_dch', {}).get(gamma_dch_key, 0.0)
                 if gamma_dch_val > 0.01:
                     combined_solution['gamma_dch'][(vehicle_id, q)] = gamma_dch_val
+                    #print(f"Vehicle {vehicle_id} discharging at node {q} with amount {gamma_dch_val:.4f}")  # DEBUG
             
             # Build consensus variables for this vehicle (matching vehicles.py pattern)
             num_nodes = len(self.N)
