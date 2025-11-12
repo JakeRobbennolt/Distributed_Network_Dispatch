@@ -436,7 +436,6 @@ class TimeExpandedVehicleGraph:
             self.states_by_time_offsets[idx] = offset
             states = self.states_by_time[t]
             self.states_by_time_data[offset:offset + len(states)] = states
-            offset += len(states)
         self.states_by_time_offsets[len(time_indices)] = offset
     
         #print(f"Vehicle {self.vehicle_id}: Built {self.num_states} states")

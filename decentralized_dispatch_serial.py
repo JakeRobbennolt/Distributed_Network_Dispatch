@@ -7,6 +7,7 @@ import gurobipy as gp
 from gurobipy import GRB
 from typing import Dict, List, Tuple, Set
 import copy
+import time
 
 class DecentralizedDispatch_Serial:
     """
@@ -303,27 +304,37 @@ class DecentralizedDispatch_Serial:
         self.e_v = e_v
         
         # Update all vehicle subproblems with current data ONCE before ADMM iterations
+        max_init_time = 0.0
         for group_id in range(len(self.vehicle_groups)):
+            start_time = time.time()
             self.vehicle_subproblems[group_id].update_model_data(w_qr, d_qr, x_v, t_v, e_v)
-
+            end_time = time.time()
+            computation_time = end_time - start_time
+            if computation_time > max_init_time:
+                max_init_time = computation_time
+        tot_time = max_init_time
         # Update TNC queue constraints ONCE before ADMM iterations
+        start_time = time.time()
         self.tnc.update_queue_constraints(w_qr, d_qr)
+        end_time = time.time()
+        tnc_time = end_time - start_time
+        tot_time += tnc_time
 
         # ADMM main loop
         for iteration in range(self.max_iterations):
             print(f"ADMM Iteration {iteration + 1}/{self.max_iterations}")
             
             # Step 1: Update vehicle subproblems (z-update) - only proximal terms change
-            self._update_vehicle_subproblems(iteration)
-            
+            vehicle_time = self._update_vehicle_subproblems(iteration)
+
             # Step 2: Update TNC and charging station operators (eta-update)
-            self._update_tnc_coordinator()
-            self._update_charging_station_operators()
+            tnc_time = self._update_tnc_coordinator()
+            iso_time = self._update_charging_station_operators()
             
             # Step 3: Update dual variables (u-update)
             self._update_tnc_dual_variables()        
             self._update_charging_station_dual_variables()
-
+            tot_time += vehicle_time + tnc_time + iso_time
             # Check convergence
             if self._check_convergence(iteration):
                 print(f"ADMM converged after {iteration + 1} iterations")
@@ -332,13 +343,16 @@ class DecentralizedDispatch_Serial:
             print(f"ADMM reached maximum iterations ({self.max_iterations})")
         
         # Extract and return results
+        print(f"!!!!!!!!!!!!!!!!!!!!!!!!!Dispatch optimization completed in {tot_time:.2f} seconds")
         return self._extract_admm_results()
     
     def _update_vehicle_subproblems(self, iteration):
         """
         Update all vehicle group subproblems in parallel (z-update step).
         """
+        init_max_time = 0.0
         for group_id in range(len(self.vehicle_groups)):
+            start_time = time.time()
             # Update vehicle group's subproblem with current consensus and dual variables
             self.vehicle_subproblems[group_id].update_and_solve_vehicles(
                 consensus_vars=self.consensus_vars,
@@ -350,12 +364,18 @@ class DecentralizedDispatch_Serial:
             
             # Update consensus variables with new solution
             self.consensus_vars[group_id] = self.vehicle_subproblems[group_id].get_consensus_variables()
+            end_time = time.time()
+            computation_time = end_time - start_time
+            if computation_time > init_max_time:
+                init_max_time = computation_time
+        return init_max_time
        
     def _update_tnc_coordinator(self):
         """
         Update the TNC coordinator for fleet-level constraints.
         First compute z_bar (averaged consensus variables), then update TNC.
         """
+        start_time = time.time()
         # Compute z_bar: average of consensus variables across all vehicle groups for TNC variables
         z_bar_tnc = {}
         
@@ -407,13 +427,17 @@ class DecentralizedDispatch_Serial:
         
         # Update TNC eta variables with the solution from coordinator
         self.eta_vars['tnc'] = self.tnc.get_eta_variables_TNC()
+        end_time = time.time()
+        return end_time - start_time
 
     def _update_charging_station_operators(self):
         """
         Update all charging station operators for charging capacity constraints.
         """
+        max_init_time = 0.0
         for q in range(len(self.N)):
             if q in self.charging_station_operators:
+                start_time = time.time()
                 # Compute average of consensus variables for this charging station
                 z_avg_station = {}
                 
@@ -446,6 +470,11 @@ class DecentralizedDispatch_Serial:
                 
                 # Update charging station eta variables
                 self.eta_vars['charging_stations'][q] = self.charging_station_operators[q].get_eta_variables_charging_stations()
+                end_time = time.time()
+                computation_time = end_time - start_time
+                if computation_time > max_init_time:
+                    max_init_time = computation_time
+        return max_init_time
     
     def _update_tnc_dual_variables(self):
         """

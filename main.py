@@ -1,5 +1,5 @@
 import math
-from simulator_parallel import SAEVSimulator
+from simulator import SAEVSimulator
 from read_network import get_network
 from time_plots import plot_time_series
 import numpy as np

@@ -144,7 +144,7 @@ class SAEVSimulator:
                 verbose=self.verbose
             )
         else:
-            return DecentralizedDispatch_Parallel(
+            return DecentralizedDispatch_Serial(
                 N=self.N,
                 V=self.V,
                 vehicle_groups=self.vehicle_groups,
@@ -236,11 +236,17 @@ class SAEVSimulator:
             self.current_time += self.timestep
             print(f"\n--- Time  {self.current_time} ---")
             
+            #start_time = time.time()
+
             # Solve the dispatch problem
             result = self.optimizer.solve_problem(
                 self.w_qr, self.d_qr, self.x_v, self.t_v, self.e_v
             )
-            
+            #start_time = time.time()
+            #end_time = time.time()
+            #computation_time = end_time - start_time
+            #print(f"!!!!!!!!!!!!!!!!!!!!!!!!!Dispatch optimization completed in {computation_time:.2f} seconds")
+
             # Extract decisions - now includes separate Y and Y_star
             y_decisions = result['y']
             Y_decisions = result['Y']
