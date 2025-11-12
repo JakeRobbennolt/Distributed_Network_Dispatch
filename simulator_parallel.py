@@ -1,6 +1,8 @@
 from centralized_dispatch import CentralizedDispatch
 from decentralized_dispatch_serial import DecentralizedDispatch_Serial
 from decentralized_dispatch_parallel import DecentralizedDispatch_Parallel
+from decentralized_dispatch_sequential import SequentialDecentralizedDispatch
+from decentralized_dispatch_greedy import GreedyDecentralizedDispatch
 import math
 import numpy as np
 import pandas as pd
@@ -40,7 +42,7 @@ class SAEVSimulator:
                  threads: int = None,
                  verbose: bool = False,
                  seed: int = 123,
-                 is_centralized: bool = True,
+                 approach: str = 'centralized',
                  vehicle_groups: List[List[int]] = None,
                  rho: float = 1.0,
                  max_iterations: int = 100,
@@ -94,7 +96,7 @@ class SAEVSimulator:
         self.store_full_history = store_full_history
 
         # Dispatch method parameters
-        self.is_centralized = is_centralized
+        self.approach = approach
         self.vehicle_groups = vehicle_groups if vehicle_groups is not None else [[v] for v in range(len(V))]
         self.rho = rho
         self.max_iterations = max_iterations
@@ -119,7 +121,7 @@ class SAEVSimulator:
         self.passenger_cohorts = defaultdict(list)  # (q,r) -> [(time, count), ...]
         
         # Create persistent workers if using parallel decentralized dispatch
-        if not self.is_centralized and self.parallel_groups and len(self.vehicle_groups) > 1:
+        if not self.approach == 'centralized' and self.parallel_groups and len(self.vehicle_groups) > 1:
             print("Simulator: Creating persistent workers for all timesteps...")
             self._create_persistent_workers()
         
@@ -183,7 +185,7 @@ class SAEVSimulator:
     
     def _create_optimizer(self):
         """Create the appropriate optimizer instance with persistent workers if available."""
-        if self.is_centralized:
+        if self.approach == 'centralized':
             return CentralizedDispatch(
                 N=self.N,
                 V=self.V,
@@ -206,7 +208,7 @@ class SAEVSimulator:
                 threads=self.threads,
                 verbose=self.verbose
             )
-        else:
+        elif self.approach == 'decentralized_sp':
             persistent_workers = None
             if self._persistent_workers is not None:
                 persistent_workers = (
@@ -247,7 +249,134 @@ class SAEVSimulator:
                 max_workers=self.max_workers,
                 persistent_workers=persistent_workers
             )
-    
+        elif self.approach == 'decentralized_exact':
+            persistent_workers = None
+            if self._persistent_workers is not None:
+                persistent_workers = (
+                    self._persistent_workers,
+                    self._persistent_task_queues,
+                    self._persistent_result_queue
+                )
+            
+            return DecentralizedDispatch_Serial(
+                N=self.N,
+                V=self.V,
+                vehicle_groups=self.vehicle_groups,
+                N_q=self.N_q.tolist(),
+                C_qr=self.C_qr.tolist(),
+                B_qr=self.B_qr.tolist(),
+                Gamma_ch=self.Gamma_ch,
+                Gamma_dch=self.Gamma_dch,
+                e_min=self.e_min,
+                e_max=self.e_max,
+                T=self.T,
+                timestep=self.timestep,
+                mu_w=self.mu_w,
+                mu_Y=self.mu_Y,
+                mu_ch=self.mu_ch,
+                mu_dch=self.mu_dch,
+                mu_T=self.mu_T,
+                rho=self.rho,
+                max_iterations=self.max_iterations,
+                convergence_tol=self.convergence_tol,
+                time_limit=self.time_limit,
+                mip_gap=self.mip_gap,
+                NumFocus=self.NumFocus,
+                intTol=self.intTol,
+                feasTol=self.feasTol,
+                threads=self.threads,
+                verbose=self.verbose,
+                parallel_groups=self.parallel_groups,
+                max_workers=self.max_workers,
+                persistent_workers=persistent_workers
+            )
+        
+        elif self.approach == 'decentralized_sequential':
+            persistent_workers = None
+            if self._persistent_workers is not None:
+                persistent_workers = (
+                    self._persistent_workers,
+                    self._persistent_task_queues,
+                    self._persistent_result_queue
+                )
+            
+            return SequentialDecentralizedDispatch(
+                N=self.N,
+                V=self.V,
+                vehicle_groups=self.vehicle_groups,
+                N_q=self.N_q.tolist(),
+                C_qr=self.C_qr.tolist(),
+                B_qr=self.B_qr.tolist(),
+                Gamma_ch=self.Gamma_ch,
+                Gamma_dch=self.Gamma_dch,
+                e_min=self.e_min,
+                e_max=self.e_max,
+                T=self.T,
+                timestep=self.timestep,
+                mu_w=self.mu_w,
+                mu_Y=self.mu_Y,
+                mu_ch=self.mu_ch,
+                mu_dch=self.mu_dch,
+                mu_T=self.mu_T,
+                rho=self.rho,
+                max_iterations=self.max_iterations,
+                convergence_tol=self.convergence_tol,
+                time_limit=self.time_limit,
+                mip_gap=self.mip_gap,
+                NumFocus=self.NumFocus,
+                intTol=self.intTol,
+                feasTol=self.feasTol,
+                threads=self.threads,
+                verbose=self.verbose,
+                parallel_groups=self.parallel_groups,
+                max_workers=self.max_workers,
+                persistent_workers=persistent_workers
+            )
+            
+        elif self.approach == 'decentralized_greedy':
+            persistent_workers = None
+            if self._persistent_workers is not None:
+                persistent_workers = (
+                    self._persistent_workers,
+                    self._persistent_task_queues,
+                    self._persistent_result_queue
+                )
+            
+            return GreedyDecentralizedDispatch(
+                N=self.N,
+                V=self.V,
+                vehicle_groups=self.vehicle_groups,
+                N_q=self.N_q.tolist(),
+                C_qr=self.C_qr.tolist(),
+                B_qr=self.B_qr.tolist(),
+                Gamma_ch=self.Gamma_ch,
+                Gamma_dch=self.Gamma_dch,
+                e_min=self.e_min,
+                e_max=self.e_max,
+                T=self.T,
+                timestep=self.timestep,
+                mu_w=self.mu_w,
+                mu_Y=self.mu_Y,
+                mu_ch=self.mu_ch,
+                mu_dch=self.mu_dch,
+                mu_T=self.mu_T,
+                rho=self.rho,
+                max_iterations=self.max_iterations,
+                convergence_tol=self.convergence_tol,
+                time_limit=self.time_limit,
+                mip_gap=self.mip_gap,
+                NumFocus=self.NumFocus,
+                intTol=self.intTol,
+                feasTol=self.feasTol,
+                threads=self.threads,
+                verbose=self.verbose,
+                parallel_groups=self.parallel_groups,
+                max_workers=self.max_workers,
+                persistent_workers=persistent_workers
+            )
+
+
+
     def initialize_simulation(self, 
                              w_qr: List[List[int]],
                              d_qr: List[List[float]],

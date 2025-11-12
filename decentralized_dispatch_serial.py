@@ -1,4 +1,4 @@
-from Decentralized.vehicle_shortest_path_linearized import VehicleGroupSubproblem
+from Decentralized.vehicle_optimization import VehicleGroupSubproblem
 from Decentralized.tnc import TNCCoordinator
 from Decentralized.charging_stations import ChargingStationOperator
 import math
@@ -51,7 +51,8 @@ class DecentralizedDispatch_Serial:
                  threads: int = None,          # Number of threads
                  verbose: bool = False,         # Whether to display solver output
                  parallel_groups: bool = True,  # Enable parallel group updates
-                 max_workers: int = 23          # Max parallel workers (default: num_groups)
+                 max_workers: int = 23,          # Max parallel workers (default: num_groups)
+                 persistent_workers: bool = True # Use persistent workers for parallelism
     ):
         """
         Initialize the Decentralized Maximum Stability Dispatch optimizer.
