@@ -284,7 +284,7 @@ class TimeExpandedVehicleGraph:
         
         self.transitions_offsets[self.num_states] = offset
     
-    def _build_reachable_graph(self, start_location: int, start_time: int, start_energy: float, w_qr, d_qr):
+    def _build_reachable_graph(self, start_location: int, start_time: int, start_energy: float, w_qr, d_qr, current_time):
         """Build graph using NumPy arrays for compact storage."""
         # Reset
         self.state_to_id.clear()
@@ -379,7 +379,10 @@ class TimeExpandedVehicleGraph:
                 action_list.append([q, 0, t, optimal_charge])
             
             # Discharging
-            if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0:
+            current_hour = (current_time // 3600) % 24  # Get hour of day (0-23)
+            is_even_hour = (current_hour % 2) == 0
+            if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0 and is_even_hour:
+            #if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0:
                 optimal_discharge = min(self.Gamma_dch, e - self.e_min)
                 new_energy = e - optimal_discharge
                 new_time = t + 1
@@ -757,7 +760,7 @@ class VehicleGroupSubproblem:
         # Add status tracking to match MIP interface
         self.status = "optimal"  # Always optimal for shortest path solutions
     
-    def update_model_data(self, w_qr, d_qr, x_v, t_v, e_v):
+    def update_model_data(self, w_qr, d_qr, x_v, t_v, e_v, current_time):
         """
         Update the model with time-varying data and build graphs for all vehicles.
         This is called once per time step, before ADMM iterations begin.
@@ -777,7 +780,7 @@ class VehicleGroupSubproblem:
             # print(f"Building graph for vehicle {vehicle_id} starting at loc {start_location}, time {start_time}, energy {start_energy}")
             # Build the reachable graph starting from when vehicle becomes available
             self.vehicle_graphs[vehicle_id]._build_reachable_graph(
-                start_location, start_time, start_energy, self.w_qr, self.d_qr
+                start_location, start_time, start_energy, self.w_qr, self.d_qr, current_time
             )
     
     def update_and_solve_vehicles(self, consensus_vars, z_vars, eta_vars, dual_vars, iteration):

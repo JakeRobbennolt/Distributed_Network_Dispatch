@@ -80,7 +80,8 @@ def _dedicated_worker_loop(worker_id, task_queue, result_queue):
                         subproblem_params['d_qr'],
                         subproblem_params['x_v'],
                         subproblem_params['t_v'],
-                        subproblem_params['e_v']
+                        subproblem_params['e_v'],
+                        subproblem_params['current_time']
                     )
                     
                     local_subproblems[group_id] = subproblem
@@ -446,7 +447,8 @@ class DecentralizedDispatch_Parallel:
                      d_qr: List[List[float]],    # Predicted future demand
                      x_v: List[int],             # Current or future vehicle locations
                      t_v: List[int],             # Time until vehicle is available at location x_v
-                     e_v: List[float]):          # Current energy levels
+                     e_v: List[float],           # Current energy levels
+                     current_time: int = 0):
         """
         Solve the decentralized optimization problem using ADMM.
         OPTIMIZED: Batch worker communication, reduce data transfers.
@@ -516,7 +518,8 @@ class DecentralizedDispatch_Parallel:
                     'd_qr': d_qr,
                     'x_v': x_v,
                     't_v': t_v,
-                    'e_v': e_v
+                    'e_v': e_v,
+                    'current_time': current_time
                 }
             
             # Worker assignments
@@ -585,7 +588,7 @@ class DecentralizedDispatch_Parallel:
             # Sequential update
             for group_id in range(len(self.vehicle_groups)):
                 print(f"Updating model data for vehicle group {group_id}...")
-                self.vehicle_subproblems[group_id].update_model_data(w_qr, d_qr, x_v, t_v, e_v)
+                self.vehicle_subproblems[group_id].update_model_data(w_qr, d_qr, x_v, t_v, e_v, current_time)
 
             self.tnc.update_queue_constraints(w_qr, d_qr)
 

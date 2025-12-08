@@ -66,6 +66,10 @@ class CentralizedDispatch:
         self.threads = threads
         self.verbose = verbose
         
+        # Pre-compute adaptive minimum energy (energy needed to reach nearest charger)
+        self.min_energy_to_charger = self._precompute_min_energy_to_charger()
+        self.e_min_adaptive = [self.e_min + self.min_energy_to_charger[q] for q in range(len(N))]
+        
         # Model and variables
         self.model = None
         self.vars = {}
@@ -74,6 +78,36 @@ class CentralizedDispatch:
         # Build the model structure (without data)
         self._build_model_structure()
     
+    def _precompute_min_energy_to_charger(self) -> List[float]:
+        """
+        Pre-compute minimum energy needed to reach nearest charging station from each node.
+        Matches the implementation in vehicle_shortest_path_linearized.py
+        
+        Returns:
+            List[float]: min_energy[q] = minimum energy to reach any charging station from node q
+        """
+        num_nodes = len(self.N)
+        
+        # Identify charging station nodes
+        charging_nodes = [q for q in range(num_nodes) if self.N_q[q] > 0]
+        
+        if len(charging_nodes) == 0:
+            # No charging stations - return zeros (shouldn't happen in practice)
+            return [0.0] * num_nodes
+        
+        min_energy = [0.0] * num_nodes
+        
+        for q in range(num_nodes):
+            if self.N_q[q] > 0:
+                # Already at a charging station
+                min_energy[q] = 0.0
+            else:
+                # Find minimum energy to reach any charging station
+                # B_qr[q][r] = energy from q to r
+                min_energy[q] = min(self.B_qr[q][r] for r in charging_nodes)
+        
+        return min_energy
+
     def _build_model_structure(self):
         """
         Build the optimization model structure with static constraints that don't depend on time-varying data.
@@ -232,13 +266,13 @@ class CentralizedDispatch:
                         )
         self.vars['w'] = w
         
-        # e^v(t+τ) - Energy level variables
+        # e^v(t+τ) - Energy level variables with ADAPTIVE bounds
         e = {}
         for v in range(len(self.V)):
             for tau in range(self.T + 1):
                 e[v, tau] = self.model.addVar(
                     vtype=GRB.CONTINUOUS,
-                    lb=self.e_min,
+                    lb=self.e_min,  # Global minimum
                     ub=self.e_max,
                     name=f"e_{v}_{tau}"
                 )
@@ -261,7 +295,8 @@ class CentralizedDispatch:
             'discharging_binary': {}, # Constraint (dischargedecision)
             'Y_star_inequality': {}, # Constraint (Y_star_inequality)
             'Y_inequality': {},       # Constraint (Y_inequality)
-            'energy_bounds': {}       # Constraint (ebounds)
+            'energy_bounds': {},      # Constraint (ebounds) - ADAPTIVE
+            'energy_feasibility': {}  # Constraint for travel feasibility
         }
         
         # Y_star total definition constraints - link Y_star_tot to sum of Y_star over time
@@ -394,6 +429,25 @@ class CentralizedDispatch:
                         self.vars['gamma_dch'][v, q, tau] <= self.vars['gamma_hat_dch'][v, q, tau],
                         name=f"discharging_binary_{v}_{q}_{tau}"
                     )
+        
+        # Add ADAPTIVE energy feasibility constraints for travel
+        # Vehicle can only travel if it has enough energy to reach destination AND nearest charger
+        for v in range(len(self.V)):
+            for q in range(len(self.N)):
+                for r in range(len(self.N)):
+                    if q != r:
+                        for tau in range(self.T + 1):
+                            if (v, q, r, tau) in self.vars['y']:
+                                # Energy after travel must be >= adaptive minimum at destination
+                                energy_needed = self.B_qr[q][r]
+                                min_energy_at_dest = self.e_min_adaptive[r]
+                                
+                                # This constraint ensures: e[v,tau] - B_qr[q,r] >= e_min_adaptive[r] when y=1
+                                # Reformulated as: e[v,tau] >= y * (B_qr[q,r] + e_min_adaptive[r])
+                                self.constraints['energy_feasibility'][v, q, r, tau] = self.model.addConstr(
+                                    self.vars['e'][v, tau] >= self.vars['y'][v, q, r, tau] * (energy_needed + min_energy_at_dest),
+                                    name=f"energy_feasibility_{v}_{q}_{r}_{tau}"
+                                )
         
         self.model.update()
     

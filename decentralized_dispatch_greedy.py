@@ -126,7 +126,7 @@ class GreedyDecentralizedDispatch:
                 q = decision['origin']
                 r = decision['destination']
                 
-                # Record routing decisions
+                # FIXED: Use consistent keys (v, q, r) not (v, q, r, 0)
                 combined_solution['y'][(v, q, r)] = 1
                 combined_solution['Y'][(v, q, r)] = 1
                 combined_solution['Y_star'][(v, q, r)] = 1
@@ -141,7 +141,7 @@ class GreedyDecentralizedDispatch:
                 r = decision['destination']
                 q = current_location
                 
-                # Record empty travel to charger
+                # FIXED: Consistent key structure
                 combined_solution['y'][(v, q, r)] = 1
                 
                 if self.verbose:
@@ -150,7 +150,7 @@ class GreedyDecentralizedDispatch:
             elif action == 'charge':
                 charge_amount = decision['charge_amount']
                 
-                # Record charging decision
+                # FIXED: Key is (v, q) not (v, q, 0)
                 gamma_fraction = min(1.0, charge_amount / self.Gamma_ch)
                 combined_solution['gamma_ch'][(v, current_location)] = gamma_fraction
                 
@@ -161,6 +161,7 @@ class GreedyDecentralizedDispatch:
                     print(f"Vehicle {v}: Charging at node {current_location} (amount: {charge_amount:.1f})")
             
             elif action == 'idle':
+                # FIXED: No decision recorded (consistent with optimization approaches)
                 if self.verbose:
                     at_charger = self.N_q[current_location] > 0
                     needs_charge = current_energy < self.e_max - 0.01
