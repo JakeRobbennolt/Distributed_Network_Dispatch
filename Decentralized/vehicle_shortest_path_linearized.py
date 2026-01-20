@@ -316,6 +316,9 @@ class TimeExpandedVehicleGraph:
             
             q, t, e = self.id_to_state[current_id]
             
+            current_hour = (current_time // 3600) % 24  # Get hour of day (0-23)
+            is_even_hour = (current_hour % 2) == 0
+            #if t >= self.T or current_id == self.terminal_state_id or (self.vehicle_id < 100 and is_even_hour):
             if t >= self.T or current_id == self.terminal_state_id:
                 self.transitions.append(np.empty((0, 3), dtype=np.int32))
                 self.action_data.append(np.empty((0, 4), dtype=np.float32))

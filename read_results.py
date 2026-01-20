@@ -47,7 +47,7 @@ def plot_queue_comparison(queue_data_dict, y_label="Queue Length",
     plt.yticks(fontsize=12)
     
     # Set x-axis limits to 2-18 hours
-    plt.xlim(2, 18)
+    plt.xlim(0, 20)
     plt.ylim(0, max_value)
 
     # Remove top and right spines
@@ -461,7 +461,7 @@ def run_parameter_analysis(
 
 
 if __name__ == "__main__":
-    base_path = "C:\\Users\\jr73453\\Desktop\\Distributed_Dispatch_Results"
+    base_path = os.path.dirname(os.path.abspath(__file__))
     
     rho_list = [5.0] #admm penalty parameter
     max_iterations_list = [25] #number of admm iterations   [10]   [1, 10, 25, 50]
@@ -477,8 +477,8 @@ if __name__ == "__main__":
     mu_ch_list = [2.0]
     mu_dch_list = [-2.0]
     mu_T_list = [1.0]
-    '''
-    # Sweep 1: Compare discharging
+
+    # Sweep 0: Compare discharging
     run_parameter_sweep(
         base_path=base_path,
         rho_list=rho_list,
@@ -498,8 +498,7 @@ if __name__ == "__main__":
         plot_prefix="vehicle_disch_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy','cumulative_discharging_energy']
     )
-    
-    '''
+
         # Sweep 1: Compare all methods
     run_parameter_sweep(
         base_path=base_path,
@@ -517,10 +516,10 @@ if __name__ == "__main__":
         mu_dch_list=mu_dch_list,
         mu_T_list=mu_T_list,
         display_names=['Centralized', 'Exact', 'Shortest Path', 'Sequential', 'Greedy'],
-        plot_prefix="method_comparison_15_12_",
+        plot_prefix="method_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy']
     )
-    '''
+
     # Sweep 2: Compare iteration counts for shortest path
     run_parameter_sweep(
         base_path=base_path,
@@ -562,7 +561,7 @@ if __name__ == "__main__":
         plot_prefix="vehicles_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy']
     )
-
+    
     # Sweep 4: Compare time horizon for shortest path
     run_parameter_sweep(
         base_path=base_path,
@@ -583,7 +582,7 @@ if __name__ == "__main__":
         plot_prefix="time_horizon_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy']
     )
-
+    '''
     # Parameter Analysis 1: Average queue length vs iterations
     run_parameter_analysis(
         base_path=base_path,

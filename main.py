@@ -18,13 +18,13 @@ if __name__ == "__main__":
 
     # Parameter lists for sweeps
     rho_list = [5.0] #admm penalty parameter
-    max_iterations_list = [10] #number of admm iterations   [10]   [1, 10, 25, 50]
-    num_steps_list = [3] #number of simulation steps
-    T_list = [6] #time horizon [10]   [6, 12, 18, 24]
+    max_iterations_list = [25] #number of admm iterations   [10]   [1, 10, 25, 50]
+    num_steps_list = [240] #number of simulation steps
+    T_list = [18] #time horizon [10]   [6, 12, 18, 24]
     timestep_list = [300] #time step in seconds
-    demand_scale_list = [50] #demand scaling factor
-    num_vehicles_list = [10] #number of vehicles  [150]   [50, 100, 150, 200, 250]
-    approach_list = ['centralized'] #['centralized', 'decentralized_exact', 'decentralized_sp', 'decentralized_sequential', 'decentralized_greedy']
+    demand_scale_list = [750] #demand scaling factor
+    num_vehicles_list = [150] #number of vehicles  [150]   [50, 100, 150, 200, 250]
+    approach_list = ['decentralized_sp'] #['centralized', 'decentralized_exact', 'decentralized_sp', 'decentralized_sequential', 'decentralized_greedy']
 
     mu_w_list = [250] #useed to be 250
     mu_Y_list = [5.0]
@@ -69,7 +69,7 @@ if __name__ == "__main__":
 
                                                         vehicles = list(range(num_vehicles)) # Vehicle IDs
                                                         vehicle_groups = [[v] for v in vehicles] # Each vehicle is its own group
-
+                                                        
                                                         # Create the simulator
                                                         simulator = SAEVSimulator(
                                                             N=nodes,
@@ -105,11 +105,12 @@ if __name__ == "__main__":
                                                             max_workers = 23,                   # Max parallel workers (default: num_groups)
                                                             store_full_history=True
                                                         )
-
+                                                        
                                                         # Create initial state by multiplying demand by 100
                                                         w_qr = [[math.floor(val * 20000) for val in row] for row in d_qr]
                                                         w_qr = np.array(w_qr, dtype=np.int16)
-
+                                                        print(sum(sum(w_qr)))
+                                                        
                                                         x_v = np.random.choice(range(len(nodes)), size=len(vehicles)).tolist()  # Random initial node indices
                                                         t_v = [0] * len(vehicles)  # All vehicles start available
                                                         e_v = np.random.uniform(25, 30, size=len(vehicles)).tolist()  # Random energy levels (probably between 20 and 100)
@@ -241,7 +242,7 @@ if __name__ == "__main__":
                                                             close_after_save=True,
                                                             timestep_seconds=timestep
                                                         )
-    
+                                                        
     # Print summary of all runs
     print("\n" + "="*100)
     print("SUMMARY OF ALL PARAMETER COMBINATIONS")
