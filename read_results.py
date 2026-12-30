@@ -498,7 +498,7 @@ if __name__ == "__main__":
         plot_prefix="vehicle_disch_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy','cumulative_discharging_energy']
     )
-
+    
         # Sweep 1: Compare all methods
     run_parameter_sweep(
         base_path=base_path,
@@ -582,6 +582,7 @@ if __name__ == "__main__":
         plot_prefix="time_horizon_comparison_",
         metrics=['unserved_queue_length', 'cumulative_net_energy']
     )
+    
     '''
     # Parameter Analysis 1: Average queue length vs iterations
     run_parameter_analysis(

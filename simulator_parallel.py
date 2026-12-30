@@ -433,8 +433,8 @@ class SAEVSimulator:
                 self.d_qr.tolist(), 
                 self.x_v.tolist(), 
                 self.t_v.tolist(), 
-                self.e_v.tolist()#,
-                #self.current_time
+                self.e_v.tolist(),
+                self.current_time
             )
             
             # Update simulation state (vectorized) and get stats

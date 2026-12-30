@@ -382,10 +382,14 @@ class TimeExpandedVehicleGraph:
                 action_list.append([q, 0, t, optimal_charge])
             
             # Discharging
-            current_hour = (current_time // 3600) % 24  # Get hour of day (0-23)
-            is_even_hour = (current_hour % 2) == 0
+            # Calculate the actual hour when this decision would be executed
+            decision_time = current_time + t * self.timestep
+            decision_hour = (decision_time // 3600) % 24
+            is_even_hour = (decision_hour % 2) == 0
+
             if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0 and is_even_hour:
-            #if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0:
+                #print(f"Vehicle {self.vehicle_id} can DISCHARGE at node {q}, time {decision_time}, energy {e:.2f}, hour {decision_hour}")  # DEBUG
+                #if e > self.e_min and self.N_q[q] > 0 and self.mu_dch > 0:
                 optimal_discharge = min(self.Gamma_dch, e - self.e_min)
                 new_energy = e - optimal_discharge
                 new_time = t + 1
